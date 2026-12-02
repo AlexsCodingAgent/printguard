@@ -15,7 +15,7 @@ short layer cooling, tip-over risk, over-flow, and bed bounds.
 
 Every finding carries a severity, a layer, a position, and a suggested repair.
 The same engine powers the pre-print auto-fixer, the hollow-frame bed packer,
-the admissibility gate, and the **Nozzy** HTML tracker.
+the admissibility gate, and the **Nozzy 3D Cinema** HTML inspector.
 
 - **Zero runtime dependencies.** Pure Python standard library.
 - **One file in, a verdict out.** `printguard gate part.gcode` exits `3` when
@@ -24,20 +24,34 @@ the admissibility gate, and the **Nozzy** HTML tracker.
 - **Runs in Colab.** One click, no local install.
 - **Deterministic.** No timestamps, no network, no telemetry, no random order.
 
-## The Nozzy visual tracker
+## The Nozzy 3D Cinema inspector
 
-`printguard sim part.gcode --html tracker.html` writes a single standalone HTML
-file. Open it from disk, from a notebook, or from Colab:
+`printguard sim part.gcode --html tracker.html` writes a single standalone HTML5
+inspector (`mode="3d"` by default, or `mode="2d"` for top-down view). Open it
+from disk, from a notebook, or inline inside Colab:
 
-- **Canvas animation** of the toolpath, coloured by printed height.
-- **GO CRAZY** replays the job at high speed.
-- **Jump to Next Crash** seeks the next `FAIL` or `WARN` move.
-- **Risk markers** in red and amber sit on the exact bed position.
-- **Finding cards** list the code, layer, message, and suggestion.
-- **No CDN and no network.** The animation trace is embedded in the file, and
-  script-closing sequences are escaped, so an untrusted file name stays inert.
+- **WebGL1 + automatic Canvas3D fallback.** Hardware-accelerated 3D toolpath
+  rendering with a pure software 3D perspective painter's-sorted fallback if
+  WebGL is unavailable or context-lost.
+- **Moving gantry & 4-zone asymmetric shroud.** Watch the twin Y-rails,
+  X-gantry bar, nozzle tip cone, silicone sock, asymmetric duct shroud, and
+  clearance wireframes (**Zones**) sweep across the CoreXY enclosure.
+- **Camera presets.** Switch smoothly between **3D Orbit**, **Follow Nozzy**,
+  **Nozzle Cam**, **Gantry Side**, and **2D Top**, plus **Turntable** spin and
+  **Reset View** (`R`).
+- **Shaders & height terrain.** Toggle **AMS Color**, **Height Z**, or
+  **Speed / Risk** coloring, **Ghost Mesh** 3D terrain, **Travels**, and
+  **Auto-slow**.
+- **Crash cinema & opt-in SFX.** **Jump to Next Crash** (`N`), **Replay Crash**
+  slow-mo lead-in, **GO CRAZY 500x**, velocity-streaked 3D sparks, extruded
+  ribbon spaghetti, victory confetti, comic speech bubbles, and opt-in Web
+  Audio **SFX** (off until clicked).
+- **100% offline & XSS-hardened.** Zero network calls or external assets;
+  embedded JSON escapes `<`, `>`, `&`, and line separators, and the client script
+  uses `textContent` and `createElement` only.
 
-The same page is what the Colab quickstart displays inline.
+The same inspector renders inside an isolated `740px` `srcdoc` iframe in the
+Colab quickstart.
 
 ## The 10 physics checks
 
@@ -240,7 +254,8 @@ failures that a height map can prove, quickly and deterministically.
   `hashlib`, `dataclasses`, and `pathlib`.
 - **PNG by hand.** The heat map is encoded with `zlib` and `struct`, so Pillow
   is not needed.
-- **HTML by hand.** The tracker is one file with an inline canvas script.
+- **HTML by hand.** The 3D inspector is one offline file with inline WebGL1 +
+  Canvas3D fallback and embedded JSON.
 - **Optional speed-ups.** If `numpy` is already installed, the simulator uses
   it for one bulk reshape. Every path has a pure-Python fallback.
 - **No network calls, no telemetry, no user-specific paths.**
@@ -263,7 +278,8 @@ src/printguard/
   fixer.py       non-destructive repair
   packer.py      STL inspection and hollow-frame bed packing
   compare.py     cost, diff, batch, and admissibility gate
-  visualize.py   PNG heat maps, delta maps, and the Nozzy tracker
+  viewer3d.py    standalone 3D WebGL1 + Canvas3D Nozzy Cinema HTML generator
+  visualize.py   PNG heat maps, delta maps, and inspector delegation
   demo.py        six demo jobs and the gallery
   cli.py         the printguard command
 colab/

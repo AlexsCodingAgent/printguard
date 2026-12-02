@@ -61,6 +61,7 @@ from .compare import (
 
 # -- visualization ----------------------------------------------------------
 from .visualize import (
+    render_3d_html_inspector,
     render_delta_png,
     render_heatmap_png,
     render_html_inspector,
@@ -102,6 +103,7 @@ __all__ = [
     "render_heatmap_png",
     "render_delta_png",
     "render_html_inspector",
+    "render_3d_html_inspector",
     "run_demo_gallery",
 ]
 
