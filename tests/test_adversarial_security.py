@@ -25,6 +25,7 @@ import json
 import math
 import re
 import struct
+import tracemalloc
 import zipfile
 import zlib
 from pathlib import Path
@@ -47,6 +48,7 @@ simulator = _require("printguard.simulator")
 visualize = _require("printguard.visualize")
 profiles = _require("printguard.profiles")
 fixer = _require("printguard.fixer")
+cli = _require("printguard.cli")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK_REL = "colab/PrintGuard_Quickstart.ipynb"
@@ -742,3 +744,126 @@ def test_readme_colab_badge_targets_the_notebook_without_private_paths():
     assert "/Users/" not in text, "README leaks a private home path"
     assert "10.0.0." not in text, "README leaks a private network address"
     assert "/Users/" not in url and "10.0.0." not in url
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI boundary: oversized payloads & path-traversal archives
+# ---------------------------------------------------------------------------
+
+
+def _run_cli_bounded(argv: list[str], capsys) -> tuple[int, str, int]:
+    """Execute ``cli.main(argv)`` under ``tracemalloc`` and return ``(rc, out, peak)``."""
+
+    tracemalloc.start()
+    try:
+        rc = int(cli.main(argv))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    captured = capsys.readouterr()
+    return rc, captured.out + captured.err, peak
+
+
+def test_cli_rejects_oversized_declared_3mf_without_expanding_memory(tmp_path, capsys):
+    forged = tmp_path / "huge_declared.3mf"
+    forged.write_bytes(
+        _forge_zip(
+            "Metadata/plate_1.gcode",
+            BENIGN_GCODE.encode("utf-8"),
+            parser.MAX_UNCOMPRESSED_BYTES + 1024,
+        )
+    )
+    refused_out = tmp_path / "should_not_exist.3mf"
+
+    rc_sim, out_sim, peak_sim = _run_cli_bounded(["sim", str(forged), "--json"], capsys)
+    rc_gate, out_gate, peak_gate = _run_cli_bounded(["gate", str(forged), "--json"], capsys)
+    rc_fix, out_fix, peak_fix = _run_cli_bounded(
+        ["fix", str(forged), "-o", str(refused_out), "--json"], capsys
+    )
+
+    assert rc_sim == 2 and json.loads(out_sim)["ok"] is False
+    assert rc_gate == 2 and json.loads(out_gate)["exit_code"] == 2
+    assert rc_fix == 2 and json.loads(out_fix)["ok"] is False
+    assert "limit" in out_sim.lower()
+    assert not refused_out.exists()
+    assert max(peak_sim, peak_gate, peak_fix) < 20_000_000
+
+
+def test_cli_rejects_oversized_plain_gcode_and_gzip_under_cap(tmp_path, monkeypatch, capsys):
+    import gzip
+
+    monkeypatch.setitem(parser.load_gcode_or_3mf.__kwdefaults__, "max_uncompressed_bytes", 50_000)
+    plain = tmp_path / "oversized.gcode"
+    plain.write_text(BOMB_PAYLOAD[:65_000], encoding="utf-8")
+    gz_path = tmp_path / "oversized.gcode.gz"
+    with gzip.open(gz_path, "wb") as gz_out:
+        gz_out.write(BOMB_PAYLOAD.encode("utf-8"))
+    refused_out = tmp_path / "never_written_fixed.gcode"
+
+    rc_plain, out_plain, peak_plain = _run_cli_bounded(["sim", str(plain), "--json"], capsys)
+    rc_gz, out_gz, peak_gz = _run_cli_bounded(["sim", str(gz_path), "--json"], capsys)
+    rc_fix, out_fix, peak_fix = _run_cli_bounded(
+        ["fix", str(plain), "-o", str(refused_out), "--json"], capsys
+    )
+
+    assert rc_plain == 2 and "limit" in out_plain.lower()
+    assert rc_gz == 2 and "limit" in out_gz.lower()
+    assert rc_fix == 2 and json.loads(out_fix)["ok"] is False
+    assert not refused_out.exists()
+    assert max(peak_plain, peak_gz, peak_fix) < 20_000_000
+
+
+@pytest.mark.parametrize(
+    "bad_member",
+    [
+        "../evil.gcode",
+        "subdir/../../escape.txt",
+        "/etc/passwd",
+        r"C:\Windows\win.ini",
+    ],
+)
+def test_cli_refuses_path_traversal_3mf_across_commands(tmp_path, bad_member, capsys):
+    work = tmp_path / "work"
+    work.mkdir()
+    clean = _plate_archive(work / "clean.3mf")
+    hostile = _plate_archive(work / "hostile.3mf", extra=[(bad_member, "pwned\n")])
+    refused_out = work / "refused_fixed.3mf"
+    before_tree = _tree(tmp_path)
+
+    rc_sim, out_sim, _ = _run_cli_bounded(["sim", str(hostile), "--json"], capsys)
+    rc_gate, out_gate, _ = _run_cli_bounded(["gate", str(hostile), "--json"], capsys)
+    rc_diff, out_diff, _ = _run_cli_bounded(
+        ["diff", str(clean), str(hostile), "--json"], capsys
+    )
+    rc_batch, out_batch, _ = _run_cli_bounded(
+        ["batch", str(hostile), "--json", "--fail-on-error"], capsys
+    )
+    rc_fix, out_fix, _ = _run_cli_bounded(
+        ["fix", str(hostile), "-o", str(refused_out), "--json"], capsys
+    )
+
+    assert rc_sim == 2 and json.loads(out_sim)["ok"] is False
+    assert rc_gate == 2 and json.loads(out_gate)["decision"] == "BLOCK"
+    assert rc_diff == 2 and json.loads(out_diff)["ok"] is False
+    batch_payload = json.loads(out_batch)
+    assert rc_batch == 3 and batch_payload["summary"]["errors"] == 1
+    assert rc_fix == 2 and json.loads(out_fix)["ok"] is False
+    assert not refused_out.exists()
+    assert _tree(tmp_path) == before_tree
+
+
+def test_cli_fix_refuses_directory_and_null_byte_output_targets(tmp_path, capsys):
+    source = tmp_path / "part.gcode"
+    source.write_text(BENIGN_GCODE, encoding="utf-8")
+    existing_dir = tmp_path / "out_dir"
+    existing_dir.mkdir()
+
+    rc_dir, out_dir, _ = _run_cli_bounded(
+        ["fix", str(source), "-o", str(existing_dir), "--json"], capsys
+    )
+    rc_nul, out_nul, _ = _run_cli_bounded(
+        ["fix", str(source), "-o", str(tmp_path / "bad\x00name.gcode"), "--json"], capsys
+    )
+
+    assert rc_dir == 2 and json.loads(out_dir)["ok"] is False
+    assert rc_nul == 2 and json.loads(out_nul)["ok"] is False

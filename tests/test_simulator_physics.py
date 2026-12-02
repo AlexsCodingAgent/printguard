@@ -10,9 +10,11 @@ absent.
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -395,3 +397,199 @@ def test_animation_trace_preserves_crash_events():
     assert trace
     blob = _blob(trace).upper()
     assert "COLLISION" in blob, f"crash not present in trace: {blob[:400]}"
+
+
+# --------------------------------------------------------------------------
+# s2 regression parity: 2.5D layer maths is deterministic and read-only
+#
+# The renderer must never be able to change physics. These tests freeze the
+# layer maths twice: first by repeating simulate() on the same G-code, second
+# by snapshotting every physics field around the viewer3d and visualize
+# renderers. Optional presentation modules skip with a reason instead of
+# skipping the whole module, so the physics contract above always runs.
+# --------------------------------------------------------------------------
+def _optional_module(module_name):
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:  # pragma: no cover - bare checkout only
+        return None
+
+
+viewer3d = _optional_module("printguard.viewer3d")
+visualize = _optional_module("printguard.visualize")
+parser_module = _optional_module("printguard.parser")
+
+
+def _need(module, module_name):
+    if module is None:  # pragma: no cover - bare checkout only
+        pytest.skip(f"{module_name} is not implemented in src/")
+    return module
+
+
+_JOBS = {
+    "clean_cube": clean_cube,
+    "floating_arch": floating_arch,
+    "crash_job": crash_job,
+    "spire_job": spire_job,
+    "low_flush_job": low_flush_job,
+}
+
+_PER_LAYER_SIDE_MM = 40.0
+_PER_LAYER_PERIMETER_MM = 4.0 * _PER_LAYER_SIDE_MM
+_CONTROL_LAYERS = 6
+_CONTROL_PATH_MM = _PER_LAYER_PERIMETER_MM * _CONTROL_LAYERS
+
+
+def _finding_signature(result):
+    return [
+        (_finding_code(finding), _finding_severity(finding), _get(finding, "layer"))
+        for finding in _findings(result)
+    ]
+
+
+def _physics_snapshot(result):
+    """Deep snapshot of every physics output the renderers could touch."""
+
+    findings = [
+        {
+            "code": _finding_code(finding),
+            "severity": _finding_severity(finding),
+            "layer": _get(finding, "layer"),
+            "x_mm": _get(finding, "x_mm", "x", default=None),
+            "y_mm": _get(finding, "y_mm", "y", default=None),
+            "z_mm": _get(finding, "z_mm", "z", default=None),
+            "message": _get(finding, "message", "text", default=None),
+            "metrics": copy.deepcopy(_get(finding, "metrics", "data", default={})),
+        }
+        for finding in _findings(result)
+    ]
+    return {
+        "verdict": _verdict(result),
+        "layer_count": _get(result, "layer_count"),
+        "move_count": _get(result, "move_count"),
+        "stats": copy.deepcopy(_get(result, "stats", default={})),
+        "heightmap_grid": copy.deepcopy(_get(result, "heightmap_grid", default=[])),
+        "min_clearance_mm": _get(result, "min_clearance_mm"),
+        "estimated_time_s": _get(result, "estimated_time_s"),
+        "findings": findings,
+        "animation_trace": copy.deepcopy(_get(result, "animation_trace", default=[])),
+        "risk_points": copy.deepcopy(_get(result, "risk_points", default=[])),
+    }
+
+
+def control_square_job(layers=_CONTROL_LAYERS, side=_PER_LAYER_SIDE_MM):
+    """Six stacked 40 mm squares: 960 mm of extruded path at a 0.45 x 0.2 bead."""
+
+    job = Job(feed=1200.0)
+    for index in range(layers):
+        job.z(round(LAYER_HEIGHT * (index + 1), 3))
+        job.comment("TYPE:Outer wall")
+        job.square(side, feed=1200.0)
+    return job.text()
+
+
+# -- 1. repeat parity -------------------------------------------------------
+@pytest.mark.parametrize("job_name", sorted(_JOBS))
+def test_simulate_is_bit_identical_across_repeat_runs(job_name):
+    """Two simulate() runs on the same G-code must agree on every physics field."""
+
+    gcode = _JOBS[job_name]()
+
+    first = _simulate(gcode)
+    second = _simulate(gcode)
+
+    assert _get(first, "layer_count") == _get(second, "layer_count")
+    assert _get(first, "move_count") == _get(second, "move_count")
+    assert _verdict(first) == _verdict(second)
+    assert _get(first, "min_clearance_mm") == _get(second, "min_clearance_mm")
+    assert _get(first, "estimated_time_s") == _get(second, "estimated_time_s")
+    assert _get(first, "heightmap_grid") == _get(second, "heightmap_grid")
+    assert _finding_signature(first) == _finding_signature(second)
+
+    first_stats = _get(first, "stats", default={})
+    second_stats = _get(second, "stats", default={})
+    assert first_stats == second_stats, "stats dict drifted between repeat runs"
+    # Extrusion total: the physics number, not a wall clock, so it must repeat.
+    assert first_stats.get("filament_mm") == second_stats.get("filament_mm")
+    assert first_stats.get("extruded_mm3") == second_stats.get("extruded_mm3")
+    # Per-layer cooling times are only projected into stats when present; the
+    # full stats comparison above guards them either way.
+    assert first_stats.get("layer_times_s") == second_stats.get("layer_times_s")
+
+
+# -- 2. viewer3d / visualize non-mutation parity ----------------------------
+@pytest.mark.parametrize("job_name", ["clean_cube", "crash_job"])
+def test_viewer_rendering_does_not_mutate_simulator_physics(job_name, tmp_path):
+    """Rendering payloads, HTML inspectors and a heatmap must not touch sim."""
+
+    viewer = _need(viewer3d, "printguard.viewer3d")
+    visual = _need(visualize, "printguard.visualize")
+
+    gcode = _JOBS[job_name]()
+    sim = _simulate(gcode)
+
+    before = _physics_snapshot(sim)
+    payload_before = copy.deepcopy(viewer.build_viewer_payload(sim))
+
+    viewer.build_viewer_payload(sim)
+    viewer.render_3d_html_inspector(sim, tmp_path / "p3d.html", mode="3d")
+    viewer.render_3d_html_inspector(sim, tmp_path / "p2d.html", mode="2d")
+    visual.render_html_inspector(sim, tmp_path / "vis.html")
+    png_path = visual.render_heatmap_png(sim, tmp_path / "heat.png")
+
+    after = _physics_snapshot(sim)
+    assert after == before, "rendering mutated the simulated physics"
+    assert viewer.build_viewer_payload(sim) == payload_before
+
+    for name in ("p3d.html", "p2d.html", "vis.html"):
+        written = tmp_path / name
+        assert written.exists() and written.stat().st_size > 0, f"{name} not written"
+    assert Path(png_path).exists()
+    assert Path(png_path).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # A fresh simulate() after rendering still reports the same physics.
+    fresh = _simulate(gcode)
+    assert _get(fresh, "layer_count") == _get(sim, "layer_count")
+    fresh_stats = _get(fresh, "stats", default={})
+    assert fresh_stats.get("filament_mm") == before["stats"].get("filament_mm")
+    assert fresh_stats.get("extruded_mm3") == before["stats"].get("extruded_mm3")
+    assert _finding_signature(fresh) == _finding_signature(sim)
+
+
+# -- 3. analytical layer count and extrusion maths -------------------------
+def test_analytical_layer_count_and_extrusion_total_are_exact():
+    """960 mm of 0.45 x 0.2 bead over 6 layers is 6 layers and 35.925 mm filament."""
+
+    viewer = _need(viewer3d, "printguard.viewer3d")
+    parser = _need(parser_module, "printguard.parser")
+
+    gcode = control_square_job()
+    sim = _simulate(gcode)
+
+    assert _get(sim, "layer_count") == _CONTROL_LAYERS, "layer stacking is wrong"
+
+    parsed = parser.parse_gcode(gcode)
+    parsed_total_mm = sum(float(move.extrude_mm) for move in parsed.moves)
+    analytical_mm = _CONTROL_PATH_MM * LINE_WIDTH * LAYER_HEIGHT / FILAMENT_AREA
+
+    # The emitted E values are quantised to 5 decimals; 960 mm of path is exact.
+    assert parsed_total_mm == pytest.approx(analytical_mm, abs=1e-3)
+    assert parsed_total_mm == pytest.approx(
+        _CONTROL_PATH_MM * LINE_WIDTH * LAYER_HEIGHT / FILAMENT_AREA, rel=1e-6
+    )
+
+    stats = _get(sim, "stats", default={})
+    # stats["filament_mm"] is reported to 2 decimals, so allow a half cent
+    # (0.005 mm) of reporting quantisation around the analytical total.
+    assert stats["filament_mm"] == pytest.approx(analytical_mm, abs=5e-3)
+    assert stats["filament_mm"] == round(parsed_total_mm, 2)
+    assert stats["extruded_mm3"] == pytest.approx(
+        parsed_total_mm * FILAMENT_AREA, abs=0.01
+    )
+
+    assert stats["bed_max_z_mm"] == pytest.approx(
+        LAYER_HEIGHT * _CONTROL_LAYERS, abs=1e-4
+    )
+    assert viewer.build_viewer_payload(sim)["meta"]["layers"] == _get(
+        sim, "layer_count"
+    )
