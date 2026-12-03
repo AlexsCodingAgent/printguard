@@ -60,6 +60,8 @@ CHECK_CODES = (
     "SEAM_UNDER_EXTRUSION",
     "VFA_RINGING_RISK",
     "CHAMBER_WARP_RISK",
+    "THIN_TALL_WALL_COLLAPSE",
+    "COARSE_STAIR_STEP_TOP",
     "NO_MOVES",
 )
 
@@ -357,6 +359,7 @@ def simulate(
     profile="bambu_p2s",
     grid_res_mm: float = 1.0,
     dark_filament: bool = False,
+    max_uncompressed_bytes: int | None = None,
 ) -> SimulationResult:
     """Run every check over ``path_or_parsed`` and return a result.
 
@@ -368,11 +371,14 @@ def simulate(
     started = time.perf_counter()
 
     prof = profile if isinstance(profile, PrinterProfile) else get_profile(profile)
-    parsed = (
-        path_or_parsed
-        if isinstance(path_or_parsed, ParsedGcode)
-        else load_gcode_or_3mf(path_or_parsed)
-    )
+    if isinstance(path_or_parsed, ParsedGcode):
+        parsed = path_or_parsed
+    elif max_uncompressed_bytes is not None:
+        parsed = load_gcode_or_3mf(
+            path_or_parsed, max_uncompressed_bytes=max_uncompressed_bytes
+        )
+    else:
+        parsed = load_gcode_or_3mf(path_or_parsed)
 
     res = _clamp_res(grid_res_mm)
     moves = parsed.moves
@@ -501,6 +507,7 @@ def simulate(
 
     feature_lower: dict[str, str] = {}
     layer_started: set[int] = set()
+    has_brim = bool(parsed.metadata.get("has_brim"))
     vfa_lo = prof.vfa_band_hz[0] * 2.0 * _DEFAULT_LINE_WIDTH_MM
     vfa_hi = prof.vfa_band_hz[1] * 2.0 * _DEFAULT_LINE_WIDTH_MM
     prev_tool = moves[0].tool if total_moves else 0
@@ -573,6 +580,8 @@ def simulate(
         if is_extrude:
             extrude_moves += 1
             total_filament += extrude
+            if not has_brim and "brim" in mv.feature_type.lower():
+                has_brim = True
             if layer not in layer_started:
                 layer_started.add(layer)
                 flag(index, "INFO", "LAYER_START")
@@ -965,7 +974,7 @@ def simulate(
                 },
                 None,
             )
-        if height < 6.0 and (width > 150.0 or depth > 150.0):
+        if height < 6.0 and (width > 150.0 or depth > 150.0) and not has_brim:
             add(
                 "CORNER_WARP_RISK",
                 "WARN",
@@ -983,6 +992,150 @@ def simulate(
                 },
                 None,
             )
+
+    # ---- 4b. thin tall perimeter wall collapse ----------------------------
+
+    hm_nx = hm.nx
+    hm_ny = hm.ny
+    hm_res = hm.res
+    hm_data = hm.data
+    step_1mm = max(1, int(round(1.0 / hm_res)))
+    thin_set: set[tuple[int, int]] = set()
+    if hm_nx > 2 * step_1mm and hm_ny > 2 * step_1mm:
+        for iy in range(step_1mm, hm_ny - step_1mm):
+            row_off = iy * hm_nx
+            row_up = (iy - step_1mm) * hm_nx
+            row_dn = (iy + step_1mm) * hm_nx
+            for ix in range(step_1mm, hm_nx - step_1mm):
+                zc = hm_data[row_off + ix]
+                if zc < 4.0:
+                    continue
+                x_thin = (
+                    (zc - hm_data[row_off + ix - step_1mm] >= 4.0)
+                    and (zc - hm_data[row_off + ix + step_1mm] >= 4.0)
+                )
+                y_thin = (
+                    (zc - hm_data[row_up + ix] >= 4.0)
+                    and (zc - hm_data[row_dn + ix] >= 4.0)
+                )
+                if x_thin or y_thin:
+                    thin_set.add((ix, iy))
+
+    if thin_set:
+        unvisited = set(thin_set)
+        long_runs: list[list[tuple[int, int]]] = []
+        best_run: list[tuple[int, int]] = []
+        while unvisited:
+            seed = unvisited.pop()
+            comp: list[tuple[int, int]] = []
+            stack = [seed]
+            while stack:
+                cx, cy = stack.pop()
+                comp.append((cx, cy))
+                for ny_i in (cy - 1, cy, cy + 1):
+                    for nx_i in (cx - 1, cx, cx + 1):
+                        nb = (nx_i, ny_i)
+                        if nb in unvisited:
+                            unvisited.remove(nb)
+                            stack.append(nb)
+            if len(comp) * hm_res >= 10.0:
+                long_runs.append(comp)
+                if len(comp) > len(best_run):
+                    best_run = comp
+        if long_runs:
+            peak_ix, peak_iy = max(
+                best_run, key=lambda cell: hm_data[cell[1] * hm_nx + cell[0]]
+            )
+            max_wall_z = max(
+                hm_data[cell[1] * hm_nx + cell[0]]
+                for comp in long_runs
+                for cell in comp
+            )
+            add(
+                "THIN_TALL_WALL_COLLAPSE",
+                "WARN",
+                0,
+                (peak_ix + 0.5) * hm_res,
+                (peak_iy + 0.5) * hm_res,
+                hm_data[peak_iy * hm_nx + peak_ix],
+                "Tall unsupported perimeter fin risks buckling or nozzle knock-over.",
+                "Eliminate sharp height drops around outer perimeters or use a full solid base skirt.",
+                {
+                    "thin_cells": len(thin_set),
+                    "longest_run_cells": len(best_run),
+                    "runs_ge_10": len(long_runs),
+                    "max_wall_z_mm": round(max_wall_z, 2),
+                },
+                None,
+            )
+
+    # ---- 8d. coarse stair-step top surfaces ------------------------------
+
+    sorted_top_z = [
+        layer_top_z[lyr]
+        for lyr in sorted(layer_top_z)
+        if layer_top_z[lyr] > 0.0
+    ]
+    layer_dzs = [
+        sorted_top_z[i] - sorted_top_z[i - 1]
+        for i in range(1, len(sorted_top_z))
+        if 0.01 < (sorted_top_z[i] - sorted_top_z[i - 1]) < 1.0
+    ]
+    if len(layer_dzs) >= 5 and hm_nx >= 3 and hm_ny >= 3:
+        layer_dzs.sort()
+        mid_dz = len(layer_dzs) // 2
+        if len(layer_dzs) % 2:
+            median_dz = layer_dzs[mid_dz]
+        else:
+            median_dz = (layer_dzs[mid_dz - 1] + layer_dzs[mid_dz]) / 2.0
+        if median_dz >= 0.18:
+            interior_cells = 0
+            shallow_cells = 0
+            sum_sx = 0.0
+            sum_sy = 0.0
+            sum_sz = 0.0
+            two_res = 2.0 * hm_res
+            for iy in range(1, hm_ny - 1):
+                row_off = iy * hm_nx
+                row_up = (iy - 1) * hm_nx
+                row_dn = (iy + 1) * hm_nx
+                for ix in range(1, hm_nx - 1):
+                    zc = hm_data[row_off + ix]
+                    if zc <= 2.5:
+                        continue
+                    zx0 = hm_data[row_off + ix - 1]
+                    zx1 = hm_data[row_off + ix + 1]
+                    zy0 = hm_data[row_up + ix]
+                    zy1 = hm_data[row_dn + ix]
+                    if zx0 <= 2.5 or zx1 <= 2.5 or zy0 <= 2.5 or zy1 <= 2.5:
+                        continue
+                    interior_cells += 1
+                    gx = (zx1 - zx0) / two_res
+                    gy = (zy1 - zy0) / two_res
+                    grad = math.hypot(gx, gy)
+                    if 0.035 < grad < 0.27:
+                        shallow_cells += 1
+                        sum_sx += (ix + 0.5) * hm_res
+                        sum_sy += (iy + 0.5) * hm_res
+                        sum_sz += zc
+            if interior_cells >= 100 and (shallow_cells / interior_cells) >= 0.30:
+                add(
+                    "COARSE_STAIR_STEP_TOP",
+                    "WARN",
+                    0,
+                    sum_sx / shallow_cells,
+                    sum_sy / shallow_cells,
+                    sum_sz / shallow_cells,
+                    "Shallow curved top slopes show visible stair-stepping at coarse layer height.",
+                    "Lower the layer height (0.08-0.12 mm) or enable adaptive layer height on shallow slopes.",
+                    {
+                        "median_layer_height_mm": round(median_dz, 4),
+                        "shallow_cell_pct": round(100.0 * shallow_cells / interior_cells, 2),
+                        "shallow_cells": shallow_cells,
+                        "interior_cells": interior_cells,
+                    },
+                    None,
+                )
 
     # ---- 8c. chamber warp -------------------------------------------------
 
@@ -1195,6 +1348,7 @@ def simulate(
         "max_z_mm": round(parsed.max_z_mm, 3),
         "bed_max_z_mm": round(global_max_z, 3),
         "collision_checks": collision_checks,
+        "brim_detected": has_brim,
         "check_counts": dict(sorted(counts.items())),
         "warnings": list(parsed.warnings),
     }

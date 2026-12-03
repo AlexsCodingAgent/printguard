@@ -593,3 +593,81 @@ def test_analytical_layer_count_and_extrusion_total_are_exact():
     assert viewer.build_viewer_payload(sim)["meta"]["layers"] == _get(
         sim, "layer_count"
     )
+
+
+def test_brim_suppression_ignores_config_comments_and_respects_brim_feature():
+    """Config comments never suppress CORNER_WARP_RISK; real FEATURE: Brim does."""
+
+    def _wide_slab(with_brim_feature: bool) -> str:
+        job = Job(feed=1200.0)
+        job.comment("brim_type = auto_brim")
+        job.comment("brim_width = 5")
+        for idx in range(5):
+            job.comment("CHANGE_LAYER")
+            job.z(round(LAYER_HEIGHT * (idx + 1), 3))
+            if idx == 0 and with_brim_feature:
+                job.comment("FEATURE: Brim")
+                job.square(184.0, feed=1200.0)
+            job.comment("FEATURE: Outer wall")
+            job.square(180.0, feed=1200.0)
+        return job.text()
+
+    no_brim = _simulate(_wide_slab(with_brim_feature=False), profile="bambu_p2s")
+    assert _has(no_brim, "CORNER_WARP_RISK")
+    assert _get(no_brim, "stats", default={}).get("brim_detected") is False
+
+    with_brim = _simulate(_wide_slab(with_brim_feature=True), profile="bambu_p2s")
+    assert not _has(with_brim, "CORNER_WARP_RISK")
+    assert _get(with_brim, "stats", default={}).get("brim_detected") is True
+
+
+def test_thin_tall_wall_collapse_flags_fin_and_skips_solid_block():
+    """Isolated 1-cell tall ridges trigger THIN_TALL_WALL_COLLAPSE; solid blocks do not."""
+
+    fin = Job(feed=1200.0)
+    for idx in range(60):
+        fin.comment("CHANGE_LAYER")
+        fin.z(round(LAYER_HEIGHT * (idx + 1), 3))
+        fin.comment("FEATURE: Outer wall")
+        fin.travel(100.0, CENTER)
+        fin.line(120.0, CENTER, feed=1200.0)
+    sim_fin = _simulate(fin.text(), profile="bambu_p2s")
+    assert _has(sim_fin, "THIN_TALL_WALL_COLLAPSE", severity="WARN")
+
+    solid = Job(feed=1200.0)
+    for idx in range(60):
+        solid.comment("CHANGE_LAYER")
+        solid.z(round(LAYER_HEIGHT * (idx + 1), 3))
+        solid.comment("FEATURE: Outer wall")
+        for y_off in range(-5, 6):
+            solid.travel(100.0, CENTER + float(y_off))
+            solid.line(120.0, CENTER + float(y_off), feed=1200.0)
+    sim_solid = _simulate(solid.text(), profile="bambu_p2s")
+    assert not _has(sim_solid, "THIN_TALL_WALL_COLLAPSE")
+
+
+def test_coarse_stair_step_top_flags_coarse_shallow_slope_and_skips_fine():
+    """0.20 mm shallow slopes trigger COARSE_STAIR_STEP_TOP; 0.10 mm slopes do not."""
+
+    def _ramp_job(layer_dz: float) -> str:
+        job = Job(feed=1200.0, layer_height=layer_dz)
+        layers = int(round(5.0 / layer_dz))
+        for idx in range(layers):
+            zl = round(layer_dz * (idx + 1), 3)
+            job.comment("CHANGE_LAYER")
+            job.z(zl)
+            job.comment("FEATURE: Top surface")
+            if zl <= 3.0:
+                x_end = 130.0
+            else:
+                x_end = max(111.0, min(130.0, 130.0 - (zl - 3.0) / 0.10))
+            for iy in range(110, 131):
+                job.travel(110.0, float(iy))
+                job.line(x_end, float(iy), feed=1200.0)
+        return job.text()
+
+    coarse_sim = _simulate(_ramp_job(0.20), profile="bambu_p2s")
+    assert _has(coarse_sim, "COARSE_STAIR_STEP_TOP", severity="WARN")
+
+    fine_sim = _simulate(_ramp_job(0.10), profile="bambu_p2s")
+    assert not _has(fine_sim, "COARSE_STAIR_STEP_TOP")

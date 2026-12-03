@@ -24,12 +24,14 @@ Bambu start/end prime and wipe sequences without a second parse.
 
 from __future__ import annotations
 
+import codecs
 import gzip
 import io
 import math
 import os
 import zipfile
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 __all__ = [
@@ -38,6 +40,7 @@ __all__ = [
     "ParsedGcode",
     "load_gcode_or_3mf",
     "parse_gcode",
+    "parse_gcode_lines",
     "FILAMENT_AREA_MM2",
     "MAX_UNCOMPRESSED_BYTES",
 ]
@@ -51,6 +54,7 @@ MAX_UNCOMPRESSED_BYTES = 120_000_000
 _ARC_MAX_SEG_MM = 0.5
 _ARC_MAX_SEGMENTS = 64
 _CHUNK = 1 << 20
+_STREAM_CHUNK = 65536
 
 _META_KEYS = frozenset(
     {
@@ -167,9 +171,35 @@ def _check_zip_member(name: str) -> None:
         raise ValueError(f"unsafe archive member (parent traversal): {name!r}")
 
 
-def _read_zip_gcode(path: str, max_bytes: int) -> str:
+def _iter_bounded_stream_lines(
+    fh, max_bytes: int, limit_message_prefix: str
+) -> Iterable[str]:
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    total = 0
+    carry = ""
+    while True:
+        block = fh.read(_STREAM_CHUNK)
+        if not block:
+            break
+        total += len(block)
+        if total > max_bytes:
+            raise ValueError(f"{limit_message_prefix} ({total} > {max_bytes})")
+        chunk_text = decoder.decode(block, final=False)
+        if not chunk_text:
+            continue
+        buf = carry + chunk_text
+        parts = buf.split("\n")
+        carry = parts.pop()
+        for line in parts:
+            yield line[:-1] if line.endswith("\r") else line
+    tail = carry + decoder.decode(b"", final=True)
+    if tail:
+        yield tail[:-1] if tail.endswith("\r") else tail
+
+
+def _parse_zip_gcode(path_or_bio, max_bytes: int, source_name: str) -> ParsedGcode:
     try:
-        zf = zipfile.ZipFile(path)
+        zf = zipfile.ZipFile(path_or_bio)
     except zipfile.BadZipFile as exc:  # pragma: no cover - defensive
         raise ValueError(f"not a readable 3MF/ZIP archive: {exc}") from exc
 
@@ -199,84 +229,53 @@ def _read_zip_gcode(path: str, max_bytes: int) -> str:
         candidates.sort(reverse=True)
         target = candidates[0][1]
 
-        chunks: list[bytes] = []
-        total = 0
         try:
             with zf.open(target) as fh:
-                while True:
-                    block = fh.read(_CHUNK)
-                    if not block:
-                        break
-                    total += len(block)
-                    if total > max_bytes:
-                        raise ValueError(
-                            "archive member expands beyond the uncompressed byte "
-                            f"limit ({total} > {max_bytes})"
-                        )
-                    chunks.append(block)
+                return parse_gcode_lines(
+                    _iter_bounded_stream_lines(
+                        fh,
+                        max_bytes,
+                        "archive member expands beyond the uncompressed byte limit",
+                    ),
+                    source_name=source_name,
+                )
         except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
-            raise ValueError(f"corrupt or invalid compressed 3MF member {target!r}: {exc}") from exc
-        return b"".join(chunks).decode("utf-8", "replace")
+            raise ValueError(
+                f"corrupt or invalid compressed 3MF member {target!r}: {exc}"
+            ) from exc
 
 
-def _read_text_file(path: str, max_bytes: int) -> str:
+def _parse_file_gcode(path: str, max_bytes: int) -> ParsedGcode:
+    source_name = os.path.basename(path)
     lower = path.lower()
     if lower.endswith(".3mf") or lower.endswith(".zip"):
-        return _read_zip_gcode(path, max_bytes)
+        return _parse_zip_gcode(path, max_bytes, source_name)
     with open(path, "rb") as _head:
         magic = _head.read(4)
     if magic[:2] == b"PK":
-        return _read_zip_gcode(path, max_bytes)
+        return _parse_zip_gcode(path, max_bytes, source_name)
 
     if lower.endswith(".gz") or magic[:2] == b"\x1f\x8b":
         with gzip.open(path, "rb") as fh:
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                block = fh.read(_CHUNK)
-                if not block:
-                    break
-                total += len(block)
-                if total > max_bytes:
-                    raise ValueError(
-                        f"gcode expands beyond the byte limit ({total} > {max_bytes})"
-                    )
-                chunks.append(block)
-        return b"".join(chunks).decode("utf-8", "replace")
+            return parse_gcode_lines(
+                _iter_bounded_stream_lines(
+                    fh, max_bytes, "gcode expands beyond the byte limit"
+                ),
+                source_name=source_name,
+            )
 
     size = os.path.getsize(path)
     if size > max_bytes:
         raise ValueError(
             f"gcode file is larger than the byte limit ({size} > {max_bytes})"
         )
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        text = fh.read()
-    if len(text) > max_bytes:
-        raise ValueError("gcode file exceeds the byte limit while reading")
-    return text
-
-
-def _resolve_source(path_or_text, max_bytes: int) -> tuple[str, str]:
-    if isinstance(path_or_text, (bytes, bytearray)):
-        raw = bytes(path_or_text)
-        if raw[:2] == b"PK":
-            return _read_zip_gcode(io.BytesIO(raw), max_bytes), "<3mf_bytes>"
-        return raw.decode("utf-8", "replace"), "<bytes>"
-
-    if isinstance(path_or_text, os.PathLike):
-        path = os.fspath(path_or_text)
-        return _read_text_file(path, max_bytes), os.path.basename(path)
-
-    text = str(path_or_text)
-    looks_like_path = (
-        "\n" not in text
-        and "\r" not in text
-        and len(text) < 4096
-        and text.strip() == text
-    )
-    if looks_like_path and os.path.isfile(text):
-        return _read_text_file(text, max_bytes), os.path.basename(text)
-    return text, "<text>"
+    with open(path, "rb") as fh:
+        return parse_gcode_lines(
+            _iter_bounded_stream_lines(
+                fh, max_bytes, "gcode file exceeds the byte limit while reading"
+            ),
+            source_name=source_name,
+        )
 
 
 def load_gcode_or_3mf(
@@ -295,8 +294,38 @@ def load_gcode_or_3mf(
     * ``NaN`` / ``Inf`` coordinates raise :class:`ValueError`.
     """
 
-    text, source_name = _resolve_source(path_or_text, max_uncompressed_bytes)
-    return parse_gcode(text, source_name=source_name)
+    if isinstance(path_or_text, (bytes, bytearray)):
+        raw = bytes(path_or_text)
+        if raw[:2] == b"PK":
+            return _parse_zip_gcode(
+                io.BytesIO(raw), max_uncompressed_bytes, "<3mf_bytes>"
+            )
+        if len(raw) > max_uncompressed_bytes:
+            raise ValueError(
+                f"gcode bytes exceed the byte limit ({len(raw)} > {max_uncompressed_bytes})"
+            )
+        return parse_gcode_lines(
+            _iter_bounded_stream_lines(
+                io.BytesIO(raw),
+                max_uncompressed_bytes,
+                "gcode bytes exceed the byte limit",
+            ),
+            source_name="<bytes>",
+        )
+
+    if isinstance(path_or_text, os.PathLike):
+        return _parse_file_gcode(os.fspath(path_or_text), max_uncompressed_bytes)
+
+    text = str(path_or_text)
+    looks_like_path = (
+        "\n" not in text
+        and "\r" not in text
+        and len(text) < 4096
+        and text.strip() == text
+    )
+    if looks_like_path and os.path.isfile(text):
+        return _parse_file_gcode(text, max_uncompressed_bytes)
+    return parse_gcode(text, source_name="<text>")
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +458,13 @@ def _linearize_arc(
 
 def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
     """Parse gcode text into a :class:`ParsedGcode`."""
+    return parse_gcode_lines(text.splitlines(), source_name=source_name)
+
+
+def parse_gcode_lines(
+    lines: Iterable[str], source_name: str = "<text>"
+) -> ParsedGcode:
+    """Parse gcode from a streaming line iterable into a :class:`ParsedGcode`."""
 
     moves: list[Move] = []
     flush_events: list[FlushEvent] = []
@@ -436,12 +472,8 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
     metadata: dict = {}
     materials: list[str] = []
 
-    has_layer_marker = (
-        ("CHANGE_LAYER" in text)
-        or ("LAYER_CHANGE" in text)
-        or (";LAYER:" in text)
-        or ("; LAYER:" in text)
-    )
+    has_layer_marker = False
+    has_brim = False
 
     x = 0.0
     y = 0.0
@@ -453,7 +485,7 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
     tool = 0
     layer = -1
     layer_z = 0.0
-    in_model = not has_layer_marker
+    in_model = True
     in_end = False
     feature = "Unknown"
     max_z = 0.0
@@ -469,6 +501,23 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
     append_move = moves.append
     move_type = Move
     isfinite = math.isfinite
+
+    def _promote_to_marker_mode() -> None:
+        nonlocal has_layer_marker, layer, layer_z, layer_count_seen, max_z, in_end
+        if has_layer_marker:
+            return
+        has_layer_marker = True
+        for mv in moves:
+            mv.layer = 0
+            if mv.feature_type != "End":
+                mv.feature_type = "Start"
+        for ev in flush_events:
+            ev.layer = 0
+        layer = -1
+        layer_z = 0.0
+        layer_count_seen = 0
+        max_z = 0.0
+        in_end = False
 
     def emit_flush(to_tool: int, flush_mm: float, at_line: int) -> None:
         nonlocal tool, last_swap_idx
@@ -493,7 +542,7 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
         tool = to_tool
 
     line_no = 0
-    for raw_line in text.splitlines():
+    for raw_line in lines:
         line_no += 1
 
         semi = raw_line.find(";")
@@ -503,9 +552,14 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
             if comment:
                 if comment.startswith("FEATURE:"):
                     feature = comment[8:].strip() or "Unknown"
+                    if "brim" in feature.lower():
+                        has_brim = True
                 elif comment.startswith("TYPE:"):
                     feature = comment[5:].strip() or "Unknown"
+                    if "brim" in feature.lower():
+                        has_brim = True
                 elif "CHANGE_LAYER" in comment or "LAYER_CHANGE" in comment:
+                    _promote_to_marker_mode()
                     layer += 1
                     if layer + 1 > layer_count_seen:
                         layer_count_seen = layer + 1
@@ -517,6 +571,7 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
                     except ValueError:
                         parsed_layer = None
                     if parsed_layer is not None:
+                        _promote_to_marker_mode()
                         layer = parsed_layer
                         if parsed_layer + 1 > layer_count_seen:
                             layer_count_seen = parsed_layer + 1
@@ -904,6 +959,7 @@ def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
 
     metadata["retractions"] = retractions
     metadata["has_layer_markers"] = has_layer_marker
+    metadata["has_brim"] = has_brim
     metadata["moves"] = len(moves)
 
     if not moves:

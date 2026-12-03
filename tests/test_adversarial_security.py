@@ -867,3 +867,20 @@ def test_cli_fix_refuses_directory_and_null_byte_output_targets(tmp_path, capsys
 
     assert rc_dir == 2 and json.loads(out_dir)["ok"] is False
     assert rc_nul == 2 and json.loads(out_nul)["ok"] is False
+
+
+def test_simulate_respects_custom_max_uncompressed_bytes(tmp_path):
+    extra_pad = "\n".join(
+        f"G1 X{100.0 + (i % 10):.1f} Y{100.0 + (i % 10):.1f} E{0.5 + i * 0.01:.3f}"
+        for i in range(150)
+    )
+    large_gcode = BENIGN_GCODE + "\n" + extra_pad + "\n"
+    archive = _plate_archive(tmp_path / "medium_plate.3mf", gcode=large_gcode)
+
+    with pytest.raises(ValueError, match="limit"):
+        simulator.simulate(archive, profile="bambu_p2s", max_uncompressed_bytes=2_000)
+
+    ok_sim = simulator.simulate(
+        archive, profile="bambu_p2s", max_uncompressed_bytes=200_000
+    )
+    assert ok_sim.ok is True
