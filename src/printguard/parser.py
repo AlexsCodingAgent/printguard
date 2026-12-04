@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import codecs
 import gzip
+import hashlib
 import io
+import json
 import math
 import os
 import zipfile
@@ -144,6 +146,7 @@ class ParsedGcode:
     """Everything the simulator needs from one slice."""
 
     source_name: str = "<text>"
+    source_sha256: str = ""
     moves: list[Move] = field(default_factory=list)
     flush_events: list[FlushEvent] = field(default_factory=list)
     layer_count: int = 0
@@ -197,7 +200,79 @@ def _iter_bounded_stream_lines(
         yield tail[:-1] if tail.endswith("\r") else tail
 
 
-def _parse_zip_gcode(path_or_bio, max_bytes: int, source_name: str) -> ParsedGcode:
+def _sha256_file(path: str) -> str:
+    """Digest of the input bytes themselves, never of a parse result."""
+
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+_MAX_META_MEMBER_BYTES = 2_000_000
+_PROJECT_SETTINGS_KEYS = (
+    "print_settings_id",
+    "from",
+    "enable_prime_tower",
+    "prime_tower_width",
+    "wipe_tower_x",
+    "wipe_tower_y",
+    "different_settings_to_system",
+    "filament_colour",
+    "filament_type",
+    "filament_settings_id",
+)
+
+
+def _read_zip_member_text(
+    zf: zipfile.ZipFile, member_info: zipfile.ZipInfo, max_bytes: int = _MAX_META_MEMBER_BYTES
+) -> str | None:
+    """Safely read a bounded UTF-8 metadata member from an open 3MF archive."""
+    _check_zip_member(member_info.filename)
+    if member_info.file_size > max_bytes:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(member_info) as fh:
+        while True:
+            block = fh.read(_STREAM_CHUNK)
+            if not block:
+                break
+            total += len(block)
+            if total > max_bytes:
+                return None
+            chunks.append(block)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _extract_archive_metadata(zf: zipfile.ZipFile) -> dict[str, object]:
+    """Extract compact slicer project/model metadata from a Bambu/Orca 3MF archive."""
+    by_lower = {info.filename.lower(): info for info in zf.infolist()}
+    archive_meta: dict[str, object] = {}
+
+    proj_info = by_lower.get("metadata/project_settings.config")
+    if proj_info is not None:
+        raw_proj = _read_zip_member_text(zf, proj_info)
+        if raw_proj:
+            try:
+                proj = json.loads(raw_proj)
+                if isinstance(proj, dict):
+                    for key in _PROJECT_SETTINGS_KEYS:
+                        if key in proj:
+                            archive_meta[key] = proj[key]
+            except (ValueError, TypeError):
+                pass
+
+    return archive_meta
+
+
+def _parse_zip_gcode(
+    path_or_bio, max_bytes: int, source_name: str, source_sha256: str = ""
+) -> ParsedGcode:
     try:
         zf = zipfile.ZipFile(path_or_bio)
     except zipfile.BadZipFile as exc:  # pragma: no cover - defensive
@@ -231,14 +306,19 @@ def _parse_zip_gcode(path_or_bio, max_bytes: int, source_name: str) -> ParsedGco
 
         try:
             with zf.open(target) as fh:
-                return parse_gcode_lines(
+                parsed = parse_gcode_lines(
                     _iter_bounded_stream_lines(
                         fh,
                         max_bytes,
                         "archive member expands beyond the uncompressed byte limit",
                     ),
                     source_name=source_name,
+                    source_sha256=source_sha256,
                 )
+            archive_meta = _extract_archive_metadata(zf)
+            if archive_meta:
+                parsed.metadata["archive_meta"] = archive_meta
+            return parsed
         except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
             raise ValueError(
                 f"corrupt or invalid compressed 3MF member {target!r}: {exc}"
@@ -247,13 +327,14 @@ def _parse_zip_gcode(path_or_bio, max_bytes: int, source_name: str) -> ParsedGco
 
 def _parse_file_gcode(path: str, max_bytes: int) -> ParsedGcode:
     source_name = os.path.basename(path)
+    source_sha256 = _sha256_file(path)
     lower = path.lower()
     if lower.endswith(".3mf") or lower.endswith(".zip"):
-        return _parse_zip_gcode(path, max_bytes, source_name)
+        return _parse_zip_gcode(path, max_bytes, source_name, source_sha256)
     with open(path, "rb") as _head:
         magic = _head.read(4)
     if magic[:2] == b"PK":
-        return _parse_zip_gcode(path, max_bytes, source_name)
+        return _parse_zip_gcode(path, max_bytes, source_name, source_sha256)
 
     if lower.endswith(".gz") or magic[:2] == b"\x1f\x8b":
         with gzip.open(path, "rb") as fh:
@@ -262,6 +343,7 @@ def _parse_file_gcode(path: str, max_bytes: int) -> ParsedGcode:
                     fh, max_bytes, "gcode expands beyond the byte limit"
                 ),
                 source_name=source_name,
+                source_sha256=source_sha256,
             )
 
     size = os.path.getsize(path)
@@ -275,6 +357,7 @@ def _parse_file_gcode(path: str, max_bytes: int) -> ParsedGcode:
                 fh, max_bytes, "gcode file exceeds the byte limit while reading"
             ),
             source_name=source_name,
+            source_sha256=source_sha256,
         )
 
 
@@ -298,7 +381,10 @@ def load_gcode_or_3mf(
         raw = bytes(path_or_text)
         if raw[:2] == b"PK":
             return _parse_zip_gcode(
-                io.BytesIO(raw), max_uncompressed_bytes, "<3mf_bytes>"
+                io.BytesIO(raw),
+                max_uncompressed_bytes,
+                "<3mf_bytes>",
+                hashlib.sha256(raw).hexdigest(),
             )
         if len(raw) > max_uncompressed_bytes:
             raise ValueError(
@@ -311,6 +397,7 @@ def load_gcode_or_3mf(
                 "gcode bytes exceed the byte limit",
             ),
             source_name="<bytes>",
+            source_sha256=hashlib.sha256(raw).hexdigest(),
         )
 
     if isinstance(path_or_text, os.PathLike):
@@ -458,13 +545,23 @@ def _linearize_arc(
 
 def parse_gcode(text: str, source_name: str = "<text>") -> ParsedGcode:
     """Parse gcode text into a :class:`ParsedGcode`."""
-    return parse_gcode_lines(text.splitlines(), source_name=source_name)
+    return parse_gcode_lines(
+        text.splitlines(),
+        source_name=source_name,
+        source_sha256=hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+    )
 
 
 def parse_gcode_lines(
-    lines: Iterable[str], source_name: str = "<text>"
+    lines: Iterable[str],
+    source_name: str = "<text>",
+    source_sha256: str = "",
 ) -> ParsedGcode:
-    """Parse gcode from a streaming line iterable into a :class:`ParsedGcode`."""
+    """Parse gcode from a streaming line iterable into a :class:`ParsedGcode`.
+
+    ``source_sha256`` is the digest of the input bytes and is supplied by the
+    loader, which is the only layer that sees them.
+    """
 
     moves: list[Move] = []
     flush_events: list[FlushEvent] = []
@@ -980,6 +1077,7 @@ def parse_gcode_lines(
 
     return ParsedGcode(
         source_name=source_name,
+        source_sha256=source_sha256,
         moves=moves,
         flush_events=flush_events,
         layer_count=layer_count,

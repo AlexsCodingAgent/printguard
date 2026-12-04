@@ -40,6 +40,17 @@ __all__ = [
     "SimulationResult",
     "simulate",
     "CHECK_CODES",
+    "GLOBAL_CODES",
+    "LAYER_SCOPED_CODES",
+    "CAMERA_VISIBLE_CODES",
+    "VISION_REFUSED_CODES",
+    "VisionLabelRefused",
+    "coordinate_scope",
+    "coordinates_expected",
+    "active_at_layer_ranges",
+    "vision_label_manifest",
+    "vision_labels",
+    "emit_vision_label",
 ]
 
 #: Every finding code the simulator can emit.
@@ -62,19 +73,189 @@ CHECK_CODES = (
     "CHAMBER_WARP_RISK",
     "THIN_TALL_WALL_COLLAPSE",
     "COARSE_STAIR_STEP_TOP",
+    "PRIME_TOWER_OVERLAP",
+    "SLICER_PROJECT_SETTINGS_DRIFT",
     "NO_MOVES",
 )
+
+#: Codes whose finding is physically location-free.  A material, a purge
+#: ratio, or a retraction statistic is a property of the whole plate, not of a
+#: point in it, so these codes may emit ``None`` for every axis.  This is a
+#: contract, not a gap: no coordinate is invented for them.
+GLOBAL_CODES = frozenset(
+    {
+        "NO_MOVES",
+        "HIGH_PURGE_RATIO",
+        "RAPID_RETRACTION_HEAT_CREEP",
+        "LOW_FLUSH_POLYMER_MIX",
+        "SLICER_PROJECT_SETTINGS_DRIFT",
+    }
+)
+
+#: Codes that describe one *layer* rather than one point.  They carry a Z
+#: height (the top of the layer) and no XY position, because the condition is
+#: true of the whole slice of the part at that height.
+LAYER_SCOPED_CODES = frozenset({"SHORT_LAYER_COOL_TIME"})
+
+
+def coordinate_scope(code: str) -> str:
+    """Return ``"point"``, ``"layer"``, or ``"global"`` for one finding code."""
+
+    if code in GLOBAL_CODES:
+        return "global"
+    if code in LAYER_SCOPED_CODES:
+        return "layer"
+    return "point"
+
+
+def coordinates_expected(code: str) -> bool:
+    """True when a finding of ``code`` must carry a full x/y/z point.
+
+    ``False`` means the code is allowed to emit ``None`` axes: global codes by
+    physics, layer-scoped codes on X and Y by definition.
+    """
+
+    return coordinate_scope(code) == "point"
+
+
+# ---------------------------------------------------------------------------
+# Vision label eligibility
+# ---------------------------------------------------------------------------
+# A finding is a *process condition*.  A training label is a *visible symptom*.
+# Only six of the nineteen codes have a strong camera signature at 1280x720
+# from one oblique view (research note D, section 5.6):
+#
+#   strong   FLOATING_EXTRUSION       -> spaghetti
+#   strong   BED_ADHESION_TIPOVER     -> detachment / warp
+#   strong   THIN_TALL_WALL_COLLAPSE  -> collapse / layer shift
+#   strong   OUT_OF_BOUNDS            -> catastrophic
+#   strong   CHAMBER_WARP_RISK        -> warp (slow, 10+ layers)
+#   strong   LOW_FLUSH_POLYMER_MIX    -> colour banding
+#
+# The other thirteen are moderate (needs silhouette), marginal (sub-pixel), or
+# have no camera consequence at all (cool time, ringing, purge ratio, clog
+# risk).  Labelling frames from those codes teaches a detector that healthy
+# prints are failures, so the subset is an allow-list, not a ranking.
+
+#: Sim codes allowed to emit a camera-training label.
+CAMERA_VISIBLE_CODES = frozenset(
+    {
+        "FLOATING_EXTRUSION",
+        "BED_ADHESION_TIPOVER",
+        "THIN_TALL_WALL_COLLAPSE",
+        "OUT_OF_BOUNDS",
+        "CHAMBER_WARP_RISK",
+        "LOW_FLUSH_POLYMER_MIX",
+    }
+)
+
+#: Why each refused code may not emit a vision label.  Declared, not inferred.
+#: A code added by another lane without a declared reason falls back to
+#: :data:`_UNDECLARED_REFUSAL_REASON`: silence is never an allow.
+_UNDECLARED_REFUSAL_REASON = (
+    "not scored for camera observability, so it is refused until a reason is declared"
+)
+
+_VISION_REFUSAL_REASON = {
+    "COLLISION_TOOLHEAD": "only the aftermath is visible; the event is faster than a frame",
+    "COLLISION_GANTRY": "off-frame and too fast to capture",
+    "TIGHT_CLEARANCE": "a near miss is invisible by definition",
+    "CORNER_WARP_RISK": "moderate: needs silhouette height, below label confidence",
+    "OVER_VOLUMETRIC_FLOW": "moderate: texture only, no distinguishable class",
+    "TOP_SKIN_RIPPLE": "marginal at 720p; cosmetic",
+    "SEAM_UNDER_EXTRUSION": "marginal at 720p; sub-pixel seam gap",
+    "COARSE_STAIR_STEP_TOP": "marginal; cosmetic",
+    "SHORT_LAYER_COOL_TIME": "no camera consequence; may surface much later as warp",
+    "RAPID_RETRACTION_HEAT_CREEP": "no camera consequence; hotend jam risk hours later",
+    "HIGH_PURGE_RATIO": "no camera consequence; purge happens off the bed",
+    "VFA_RINGING_RISK": "no camera consequence at 480-720p",
+    "NO_MOVES": "nothing is printed, so there is no frame to label",
+}
+
+#: Codes that exist in the vocabulary but may never produce a vision label.
+VISION_REFUSED_CODES = frozenset(CHECK_CODES) - CAMERA_VISIBLE_CODES
+
+
+class VisionLabelRefused(ValueError):
+    """Raised when a caller asks for a vision label from an ineligible code."""
+
+
+#: How long a defect stays visible after the layer that first reported it.
+#:
+#: ``geometry``: every layer from onset up to the last layer that extrudes
+#: within ``_PERSIST_RADIUS_MM`` of the reported point.  The simulator has no
+#: notion of part identity, so a radius is the declared proxy for "the same
+#: object is still being printed there".
+#: ``plate``: onset to the last layer of the print; the condition is a property
+#: of the whole build.
+#: ``layer``: onset only; the band extent is not knowable from the G-code.
+_PERSISTENCE_POLICY = {
+    "FLOATING_EXTRUSION": "geometry",
+    "BED_ADHESION_TIPOVER": "geometry",
+    "THIN_TALL_WALL_COLLAPSE": "geometry",
+    "OUT_OF_BOUNDS": "plate",
+    "CHAMBER_WARP_RISK": "plate",
+    "LOW_FLUSH_POLYMER_MIX": "layer",
+}
+
+#: Default XY sphere of influence for a geometry-anchored defect, in mm.
+#: One part's worth of material in the build plane; it is wider than the P2S
+#: duct shroud reach (24-43 mm is the toolhead, not the part) and narrower than
+#: a full plate, so a second object on the far side of the bed cannot inherit
+#: the label.
+_PERSIST_RADIUS_MM = 25.0
+
+#: Wider radius for a tip-over: the parted object lies displaced by up to its
+#: own height, so the neighbourhood must cover the part, not a local patch.
+_PERSIST_RADIUS_BY_CODE = {"BED_ADHESION_TIPOVER": 60.0}
+
+#: Cell size of the per-layer occupancy index used to end a persistent label.
+_PERSIST_CELL_MM = 4.0
+
+
 
 _DEFAULT_LINE_WIDTH_MM = 0.42
 _TOP_SKIN_LIMIT_MM_S = 205.0
 _TOP_SKIN_LIMIT_DARK_MM_S = 90.0
 _FLOAT_MIN_RUN_MM = 4.0
-_FLOAT_BRIDGE_MAX_MM = 16.0
 _FLOAT_MIN_GAP_MM = 0.5
 _SHORT_LAYER_S = 6.0
 _MIN_FLUSH_MM3 = 700.0
 _TRACE_CAP = 8000
 _SEVERITY_RANK = {"FAIL": 3, "WARN": 2, "SWAP": 2, "INFO": 1}
+
+#: Arc-length spacing used to sample a merged extrusion span for support.
+#: Fixed in millimetres so the sample set depends on geometry, never on how a
+#: slicer chopped the same span into chords.
+_FLOAT_SAMPLE_MM = 0.5
+#: Hard cap on samples per merged span; spacing grows instead of dropping data.
+_FLOAT_MAX_SAMPLES = 8192
+#: Two extrusion moves join a span when their endpoints match to this tolerance.
+_SPAN_JOIN_EPS_MM = 1e-6
+#: Material within this distance of a span's own height is not "below" it.
+_SUPPORT_EPS_MM = 1e-6
+#: Heights closer than this are the same peak when picking a report point.
+_HEIGHT_EPS_MM = 1e-9
+#: A cell is top-exposed when nothing above it exceeds this tolerance.
+_TOP_EXPOSED_TOL_MM = 0.05
+#: Cap on deferred top-exposure candidates kept in memory.
+_TOP_CANDIDATE_CAP = 50000
+#: Material within this radius below a span is *contact* support: the path is
+#: resting on something.  One line width, so grid cells cannot hide a gap.
+_CONTACT_RADIUS_MM = 1.0
+#: Material within this radius below a span makes a contact-free stretch a
+#: *bridged* gap rather than an opening.  Six millimetres is the widest gap
+#: between sparse-infill lines that a solid top routinely spans.
+_BRIDGE_RADIUS_MM = 6.0
+#: A first layer that reaches this far past the layer above is a brim.
+_BRIM_MIN_MM = 2.0
+#: TIGHT_CLEARANCE warns when the obstacle is outside the collision margin but
+#: within this distance of it.  Without a band the warning can never fire: the
+#: collision test already uses ``pad == safety_margin``, so "not colliding"
+#: implies "clearance >= margin" and the old ``clearance < margin`` was empty.
+_TIGHT_CLEARANCE_BAND_MM = 2.0
+#: The bbox span past which a high-shrink material needs a chamber.
+_LARGE_PART_SPAN_MM = 150.0
 
 _SEV_ORDER = {"FAIL": 0, "WARN": 1, "SWAP": 1, "INFO": 2}
 
@@ -96,6 +277,12 @@ class Finding:
     suggestion: str
     metrics: dict = field(default_factory=dict)
 
+    @property
+    def has_location(self) -> bool:
+        """True only when every axis is a real number."""
+
+        return self.x_mm is not None and self.y_mm is not None and self.z_mm is not None
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -106,6 +293,7 @@ class SimulationResult:
     verdict: str = "PASS"
     profile_id: str = ""
     source_name: str = ""
+    input_sha256: str = ""
     elapsed_s: float = 0.0
     layer_count: int = 0
     move_count: int = 0
@@ -119,13 +307,23 @@ class SimulationResult:
     bed_y_mm: float = 0.0
     risk_points: list[dict] = field(default_factory=list)
     animation_trace: list[dict] = field(default_factory=list)
+    #: Persistent vision-label ranges, keyed by finding code, as
+    #: ``{code: [[start_layer, end_layer], ...]}``.  Opt-in: ``findings`` is
+    #: unchanged, and ``to_dict`` omits this unless asked.
+    active_at_layer: dict = field(default_factory=dict)
 
-    def to_dict(self, include_grid: bool = False, include_trace: bool = False) -> dict:
+    def to_dict(
+        self,
+        include_grid: bool = False,
+        include_trace: bool = False,
+        include_vision_labels: bool = False,
+    ) -> dict:
         payload = {
             "ok": self.ok,
             "verdict": self.verdict,
             "profile_id": self.profile_id,
             "source_name": self.source_name,
+            "input_sha256": self.input_sha256,
             "elapsed_s": round(self.elapsed_s, 4),
             "layer_count": self.layer_count,
             "move_count": self.move_count,
@@ -142,6 +340,8 @@ class SimulationResult:
             payload["heightmap_grid"] = self.heightmap_grid
         if include_trace:
             payload["animation_trace"] = self.animation_trace
+        if include_vision_labels:
+            payload["vision_labels"] = vision_label_manifest(self)
         return payload
 
 
@@ -178,7 +378,16 @@ class _HeightMap:
             iy = self.ny - 1
         return self.data[iy * self.nx + ix]
 
-    def local_max(self, x: float, y: float, radius_cells: int = 1) -> float:
+    def support_below(
+        self, x: float, y: float, radius_cells: int, z_top: float
+    ) -> float:
+        """Tallest material strictly below ``z_top`` within ``radius_cells``.
+
+        Support is defined by height, never by print order: material at or
+        above ``z_top`` is what the span is *above*, not what holds it up.
+        Returns ``0.0`` when nothing below is found.
+        """
+
         nx = self.nx
         ny = self.ny
         data = self.data
@@ -188,14 +397,44 @@ class _HeightMap:
         x1 = min(nx - 1, ix + radius_cells)
         y0 = max(0, iy - radius_cells)
         y1 = min(ny - 1, iy + radius_cells)
+        ceiling = z_top - _SUPPORT_EPS_MM
         best = 0.0
         for row in range(y0, y1 + 1):
             base = row * nx
             for col in range(x0, x1 + 1):
                 v = data[base + col]
-                if v > best:
+                if best < v < ceiling:
                     best = v
         return best
+
+    def is_supported(
+        self, x: float, y: float, radius_cells: int, z_top: float
+    ) -> bool:
+        """True when material within ``radius_cells`` holds a span at ``z_top``.
+
+        Support means a cell strictly below ``z_top`` but no more than
+        ``_FLOAT_MIN_GAP_MM`` below it.  The scan exits on the first hit, which
+        is what keeps long supported spans cheap.
+        """
+
+        nx = self.nx
+        ny = self.ny
+        data = self.data
+        ix = int(x / self.res)
+        iy = int(y / self.res)
+        x0 = max(0, ix - radius_cells)
+        x1 = min(nx - 1, ix + radius_cells)
+        y0 = max(0, iy - radius_cells)
+        y1 = min(ny - 1, iy + radius_cells)
+        floor = z_top - _FLOAT_MIN_GAP_MM
+        ceiling = z_top - _SUPPORT_EPS_MM
+        for row in range(y0, y1 + 1):
+            base = row * nx
+            for col in range(x0, x1 + 1):
+                v = data[base + col]
+                if floor < v < ceiling:
+                    return True
+        return False
 
     def raster(self, x0: float, y0: float, z0: float, x1: float, y1: float, z1: float) -> None:
         res = self.res
@@ -250,8 +489,23 @@ class _HeightMap:
             if pz > coarse[coarse_cell]:
                 coarse[coarse_cell] = pz
 
-    def rect_max(self, x0: float, y0: float, x1: float, y1: float, budget: int = 2048):
-        """Return ``(height, x, y)`` of the tallest coarse cell in the box."""
+    def rect_max(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        budget: int = 2048,
+        near: tuple[float, float] | None = None,
+    ):
+        """Return ``(height, x, y)`` of the tallest cell in the box.
+
+        ``near`` is the nozzle position.  When it is given, the returned point
+        is the *contacting edge* of the tallest feature: the nearest cell that
+        reaches the peak height, refined on the fine grid.  Without it the
+        first maximal cell in scan order is returned, which is the legacy
+        behaviour and can report a part's far edge.
+        """
 
         cres = self.cres
         cnx = self.cnx
@@ -283,17 +537,93 @@ class _HeightMap:
 
         coarse = self.coarse
         best = -1.0
-        best_x = cx0
-        best_y = cy0
         for cy in range(cy0, cy1 + 1, stride):
             base = cy * cnx
             for cx in range(cx0, cx1 + 1, stride):
                 value = coarse[base + cx]
-                if value > best:
-                    best = value
-                    best_x = cx
-                    best_y = cy
-        return best, (best_x + 0.5) * cres, (best_y + 0.5) * cres
+                best = max(best, value)
+
+        best_x = cx0
+        best_y = cy0
+        if near is not None:
+            # Nearest coarse cell that holds the peak, so a wide flat top
+            # reports the edge facing the nozzle instead of the far corner.
+            nx = near[0] / cres
+            ny = near[1] / cres
+            best_d = float("inf")
+            floor = best - _HEIGHT_EPS_MM
+            for cy in range(cy0, cy1 + 1, stride):
+                base = cy * cnx
+                for cx in range(cx0, cx1 + 1, stride):
+                    if coarse[base + cx] < floor:
+                        continue
+                    dx = cx - nx
+                    dy = cy - ny
+                    d = dx * dx + dy * dy
+                    if d < best_d:
+                        best_d = d
+                        best_x = cx
+                        best_y = cy
+        else:
+            # Legacy: first cell in scan order that reaches the peak.
+            floor = best - _HEIGHT_EPS_MM
+            found = False
+            for cy in range(cy0, cy1 + 1, stride):
+                base = cy * cnx
+                for cx in range(cx0, cx1 + 1, stride):
+                    if coarse[base + cx] >= floor:
+                        best_x = cx
+                        best_y = cy
+                        found = True
+                        break
+                if found:
+                    break
+
+        point = self._nearest_peak_cell(best_x, best_y, best, near)
+        return best, point[0], point[1]
+
+    def _nearest_peak_cell(
+        self,
+        cx: int,
+        cy: int,
+        peak: float,
+        near: tuple[float, float] | None,
+    ) -> tuple[float, float]:
+        """Fine-grid point inside coarse cell ``(cx, cy)`` that reaches ``peak``.
+
+        Falls back to the coarse cell centre when the peak is not present at
+        fine resolution or no query point was supplied.
+        """
+
+        res = self.res
+        nx = self.nx
+        ny = self.ny
+        data = self.data
+        ix0 = max(0, int(cx * self.cres / res))
+        iy0 = max(0, int(cy * self.cres / res))
+        ix1 = min(nx - 1, int((cx + 1) * self.cres / res) - 1)
+        iy1 = min(ny - 1, int((cy + 1) * self.cres / res) - 1)
+        ix1 = max(ix1, ix0)
+        iy1 = max(iy1, iy0)
+        floor = peak - _HEIGHT_EPS_MM
+        best: tuple[float, float] | None = None
+        best_d = float("inf")
+        for iy in range(iy0, iy1 + 1):
+            base = iy * nx
+            for ix in range(ix0, ix1 + 1):
+                if data[base + ix] < floor:
+                    continue
+                if near is None:
+                    return ((ix + 0.5) * res, (iy + 0.5) * res)
+                dx = (ix + 0.5) * res - near[0]
+                dy = (iy + 0.5) * res - near[1]
+                d = dx * dx + dy * dy
+                if d < best_d:
+                    best_d = d
+                    best = ((ix + 0.5) * res, (iy + 0.5) * res)
+        if best is None:
+            return ((cx + 0.5) * self.cres, (cy + 0.5) * self.cres)
+        return best
 
     def rows(self) -> list[list[float]]:
         nx = self.nx
@@ -346,6 +676,251 @@ def _family(material: str) -> str:
     if "NYLON" in text or "PA" in text:
         return "PA"
     return text
+
+
+# ---------------------------------------------------------------------------
+# Continuous-span analysis
+# ---------------------------------------------------------------------------
+
+
+class _Span:
+    """One maximal chain of contiguous extruding moves.
+
+    ``points`` is the deposited polyline.  ``lengths[i]`` is the cumulative arc
+    length at ``points[i]`` so any arc-length position can be sampled without
+    caring how many G1 moves the slicer needed to draw it.
+    """
+
+    __slots__ = ("first_index", "layer", "lengths", "points", "total", "z")
+
+    def __init__(self, layer: int, first_index: int) -> None:
+        self.points: list[tuple[float, float, float]] = []
+        self.lengths: list[float] = [0.0]
+        self.total = 0.0
+        self.layer = layer
+        self.first_index = first_index
+        self.z = 0.0
+
+    def append(self, point: tuple[float, float, float]) -> None:
+        if self.points:
+            px, py, _ = self.points[-1]
+            x, y, _ = point
+            self.total += math.hypot(x - px, y - py)
+            self.lengths.append(self.total)
+        else:
+            self.lengths = [0.0]
+        self.points.append(point)
+        self.z = point[2]
+
+    def at(self, distance: float) -> tuple[float, float, float]:
+        """Point at one arc-length position, rounded to the micrometre."""
+
+        points = self.points
+        if len(points) == 1:
+            x, y, z = points[0]
+            return (round(x, 6), round(y, 6), round(z, 6))
+        lengths = self.lengths
+        lo = 0
+        hi = len(lengths) - 1
+        while lo < hi - 1:
+            mid = (lo + hi) // 2
+            if lengths[mid] <= distance:
+                lo = mid
+            else:
+                hi = mid
+        seg_len = lengths[hi] - lengths[lo]
+        if seg_len <= 0.0:
+            t = 0.0
+        else:
+            t = (distance - lengths[lo]) / seg_len
+            t = min(1.0, max(0.0, t))
+        x0, y0, z0 = points[lo]
+        x1, y1, z1 = points[hi]
+        return (
+            round(x0 + (x1 - x0) * t, 6),
+            round(y0 + (y1 - y0) * t, 6),
+            round(z0 + (z1 - z0) * t, 6),
+        )
+
+
+def _top_exposed(
+    hm: _HeightMap,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    z: float,
+) -> bool:
+    """True when no cell under this move holds material above ``z``.
+
+    This is the geometric definition of a top surface: the cell's final height
+    is the move's own height, so the move is what the nozzle left visible.
+    A ``;TYPE:`` comment is never consulted.
+    """
+
+    samples = (
+        (x0, y0),
+        (x0 + (x1 - x0) * 0.25, y0 + (y1 - y0) * 0.25),
+        (x0 + (x1 - x0) * 0.5, y0 + (y1 - y0) * 0.5),
+        (x0 + (x1 - x0) * 0.75, y0 + (y1 - y0) * 0.75),
+        (x1, y1),
+    )
+    ceiling = z + _TOP_EXPOSED_TOL_MM
+    for px, py in samples:
+        if hm.get_xy(px, py) <= ceiling:
+            return True
+    return False
+
+
+def _brim_from_layer_bbox(layer_bbox: dict[int, list[float]]) -> bool | None:
+    """True/False when two layers can be compared, ``None`` when they cannot.
+
+    A brim is a first-layer flange that reaches past the body above it, so the
+    measurement needs no ``;TYPE:`` label and a renamed comment cannot silence
+    a corner-warp warning.
+    """
+
+    if len(layer_bbox) < 2:
+        return None
+    first_two = sorted(layer_bbox)[:2]
+    base = layer_bbox[first_two[0]]
+    body = layer_bbox[first_two[1]]
+    extension = max(
+        body[0] - base[0],
+        body[1] - base[1],
+        base[2] - body[2],
+        base[3] - body[3],
+    )
+    return extension >= _BRIM_MIN_MM - 1e-9
+
+
+def _build_spans(moves) -> dict[int, list[_Span]]:
+    """Merge contiguous collinear-or-not extrusion moves into maximal spans.
+
+    Chain boundaries are physical: a travel, a retraction, a Z change, a tool
+    change, or a non-extruding move ends the chain.  Nothing here looks at a
+    ``;TYPE:`` label, and nothing counts chords.
+    """
+
+    spans: dict[int, list[_Span]] = {}
+    for index, mv in enumerate(moves):
+        if mv.extrude_mm <= 0.0:
+            continue
+        if mv.feature_type == "Start" or mv.feature_type == "End":
+            continue
+        x0, y0, z0 = mv.x0, mv.y0, mv.z0
+        x1, y1, z1 = mv.x1, mv.y1, mv.z1
+        if not all(
+            math.isfinite(value) for value in (x0, y0, z0, x1, y1, z1)
+        ):
+            continue
+        if max(abs(x0), abs(y0), abs(z0), abs(x1), abs(y1), abs(z1)) > 1e6:
+            continue
+        if math.hypot(x1 - x0, y1 - y0) <= 0.0:
+            continue
+
+        bucket = spans.setdefault(mv.layer, [])
+        joined = False
+        if bucket:
+            span = bucket[-1]
+            last_x, last_y, last_z = span.points[-1]
+            if (
+                abs(last_x - x0) <= _SPAN_JOIN_EPS_MM
+                and abs(last_y - y0) <= _SPAN_JOIN_EPS_MM
+                and abs(last_z - z0) <= _SPAN_JOIN_EPS_MM
+            ):
+                span.append((x1, y1, z1))
+                joined = True
+        if not joined:
+            span = _Span(mv.layer, index)
+            span.append((x0, y0, z0))
+            span.append((x1, y1, z1))
+            bucket.append(span)
+    return spans
+
+
+def _sample_span(
+    span: _Span, min_step_mm: float
+) -> tuple[float, list[tuple[float, float, float]]]:
+    """Return ``(spacing, points)`` for one span, independent of chord count."""
+
+    total = span.total
+    if total <= 0.0:
+        return (min_step_mm, [])
+    step = max(_FLOAT_SAMPLE_MM, float(min_step_mm))
+    if total / step > _FLOAT_MAX_SAMPLES:
+        step = total / _FLOAT_MAX_SAMPLES
+    count = math.ceil(total / step)
+    points = [span.at(min(total, k * step)) for k in range(count + 1)]
+    return (step, points)
+
+
+def _span_support_runs(
+    span: _Span,
+    contact_supported,
+    bridge_supported,
+    support_at,
+    min_step_mm: float = _FLOAT_SAMPLE_MM,
+) -> list[dict]:
+    """Unsupported arc-length runs along one merged span.
+
+    A run is a maximal stretch with no *contact* support: nothing under the
+    path within a line width.  Such a stretch is a defect only when it also
+    crosses an opening, that is, when some sample in it has no material within
+    the bridge radius either.  A solid top printed across sparse infill has no
+    contact under each line but is bridged for its whole length, so it stays
+    quiet; a 15 mm bridge between two pillars has an open middle and fails.
+
+    ``contact_supported`` and ``bridge_supported`` both take ``(x, y, z)``.
+    ``support_at`` returns the tallest material strictly below ``z``.
+
+    Runs are measured in arc length, so a 40 mm gap is 40 mm whether it
+    arrives as one move, ten 4 mm chords, or twenty 2 mm chords.
+    """
+
+    step, points = _sample_span(span, min_step_mm)
+    if len(points) < 2:
+        return []
+    total = span.total
+    flags = [not contact_supported(px, py, pz) for px, py, pz in points]
+
+    runs: list[dict] = []
+    index = 0
+    count = len(points)
+    while index < count:
+        if not flags[index]:
+            index += 1
+            continue
+        start = index
+        while index < count and flags[index]:
+            index += 1
+        end = index
+        run_start = min(total, start * step)
+        run_end = min(total, end * step)
+        if run_end - run_start < _FLOAT_MIN_RUN_MM:
+            continue
+        bridged = True
+        for px, py, pz in points[start:end]:
+            if not bridge_supported(px, py, pz):
+                bridged = False
+                break
+        if bridged:
+            continue
+        min_gap = 0.0
+        for px, py, pz in points[start:end]:
+            min_gap = max(min_gap, pz - support_at(px, py, pz))
+        point = points[start]
+        runs.append(
+            {
+                "start_mm": run_start,
+                "length_mm": run_end - run_start,
+                "gap_mm": min_gap,
+                "anchored": start > 0 and end < count,
+                "point": point,
+            }
+        )
+    return runs
+
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +989,9 @@ def simulate(
     seen: set[tuple[str, int]] = set()
     counts: dict[str, int] = {}
     key_flags: dict[int, tuple[str, str]] = {}
+    #: Last layer that extruded inside each coarse XY cell.  Used only to end a
+    #: persistent vision label, never to decide a finding.
+    cell_last_layer: dict[tuple[int, int], int] = {}
 
     max_findings_per_code = 250
 
@@ -480,7 +1058,7 @@ def simulate(
 
     times = [0.0] * total_moves
     t_cum = 0.0
-    current_layer = -1
+    current_layer = -2  # sentinel: the first move always opens its layer
     layer_acc = 0.0
     layer_times: dict[int, float] = {}
     layer_top_z: dict[int, float] = {}
@@ -495,18 +1073,76 @@ def simulate(
     bbox_y0 = float("inf")
     bbox_x1 = float("-inf")
     bbox_y1 = float("-inf")
+    model_x0 = float("inf")
+    model_y0 = float("inf")
+    model_x1 = float("-inf")
+    model_y1 = float("-inf")
+    pt_x0 = float("inf")
+    pt_y0 = float("inf")
+    pt_x1 = float("-inf")
+    pt_y1 = float("-inf")
+    tool_swaps = 0
 
     total_filament = 0.0
     extrude_moves = 0
     travel_moves = 0
     max_flow = 0.0
     max_speed = 0.0
-    float_run = 0.0
-    float_start: tuple[float, float, float, int] | None = None
-    float_gap = 0.0
+    layer_spans = _build_spans(moves)
+    resolved_layers: set[int] = set()
+    top_candidates: list[tuple[int, int, float, float, float, float, float, float]] = []
+    contact_cells = max(1, round(_CONTACT_RADIUS_MM / res))
+    bridge_cells = max(contact_cells, round(_BRIDGE_RADIUS_MM / res))
+
+    def resolve_layer(target_layer: int) -> None:
+        """Charge every continuous span of one layer against material below.
+
+        Called when the layer starts, so the height map holds only earlier
+        layers.  A span is judged once, on merged geometry, and never per
+        chord, so segmentation cannot change the verdict.
+        """
+
+        if target_layer in resolved_layers:
+            return
+        resolved_layers.add(target_layer)
+        min_step = max(_FLOAT_SAMPLE_MM, res)
+        for span in layer_spans.get(target_layer, ()):
+            for run in _span_support_runs(
+                span,
+                lambda px, py, pz: hm.is_supported(px, py, contact_cells, pz),
+                lambda px, py, pz: hm.is_supported(px, py, bridge_cells, pz),
+                lambda px, py, pz: hm.support_below(px, py, bridge_cells, pz),
+                min_step,
+            ):
+                # One threshold for every span.  The old 16 mm allowance was
+                # keyed on a ;TYPE: label (infill/top/solid/bridge), so a
+                # renamed comment could hide a 15 mm arch; geometry now decides
+                # for itself and an anchored air bridge is still an overhang.
+                if run["length_mm"] < _FLOAT_MIN_RUN_MM:
+                    continue
+                px, py, pz = run["point"]
+                add(
+                    "FLOATING_EXTRUSION",
+                    "FAIL",
+                    span.layer,
+                    px,
+                    py,
+                    pz,
+                    "Material is extruded in mid-air with no support below.",
+                    "Enable supports, add a support blocker, or orient the "
+                    "model so this span is shorter than 4 mm.",
+                    {
+                        "run_mm": round(run["length_mm"], 2),
+                        "gap_mm": round(run["gap_mm"], 2),
+                        "span_start_mm": round(run["start_mm"], 2),
+                        "anchored": run["anchored"],
+                    },
+                    span.first_index,
+                )
 
     feature_lower: dict[str, str] = {}
     layer_started: set[int] = set()
+    layer_bbox: dict[int, list[float]] = {}
     has_brim = bool(parsed.metadata.get("has_brim"))
     vfa_lo = prof.vfa_band_hz[0] * 2.0 * _DEFAULT_LINE_WIDTH_MM
     vfa_hi = prof.vfa_band_hz[1] * 2.0 * _DEFAULT_LINE_WIDTH_MM
@@ -531,6 +1167,7 @@ def simulate(
                 layer_times[current_layer] = layer_acc
             layer_acc = 0.0
             current_layer = layer
+            resolve_layer(layer)
 
         dx = x1 - x0
         dy = y1 - y0
@@ -556,6 +1193,7 @@ def simulate(
             max_speed = speed
 
         if mv.tool != prev_tool:
+            tool_swaps += 1
             flag(index, "SWAP", "TOOL_SWAP")
             prev_tool = mv.tool
 
@@ -597,8 +1235,43 @@ def simulate(
                 bbox_y0 = y1
             if y1 > bbox_y1:
                 bbox_y1 = y1
+            if (dx * dx + dy * dy) > 1e-6:
+                feat_low = feature_lower.get(mv.feature_type)
+                if feat_low is None:
+                    feat_low = mv.feature_type.lower()
+                    feature_lower[mv.feature_type] = feat_low
+                if "prime tower" in feat_low or "wipe tower" in feat_low:
+                    if x1 < pt_x0:
+                        pt_x0 = x1
+                    if x1 > pt_x1:
+                        pt_x1 = x1
+                    if y1 < pt_y0:
+                        pt_y0 = y1
+                    if y1 > pt_y1:
+                        pt_y1 = y1
+                elif "brim" not in feat_low:
+                    if x1 < model_x0:
+                        model_x0 = x1
+                    if x1 > model_x1:
+                        model_x1 = x1
+                    if y1 < model_y0:
+                        model_y0 = y1
+                    if y1 > model_y1:
+                        model_y1 = y1
             if z1 > layer_top_z.get(layer, 0.0):
                 layer_top_z[layer] = z1
+            box = layer_bbox.get(layer)
+            if box is None:
+                layer_bbox[layer] = [x1, y1, x1, y1]
+            else:
+                if x1 < box[0]:
+                    box[0] = x1
+                if y1 < box[1]:
+                    box[1] = y1
+                if x1 > box[2]:
+                    box[2] = x1
+                if y1 > box[3]:
+                    box[3] = y1
 
         # -- 7. bed bounds -------------------------------------------------
         out_of_usable_extrude = is_extrude and (
@@ -637,13 +1310,17 @@ def simulate(
             )
 
         # -- 1. swept-volume collision ------------------------------------
-        if z1 < global_max_z - 0.5:
+        # A Z-only move has no plan displacement, so it cannot sweep into
+        # anything: the nozzle is already at that XY.  Skipping it stops every
+        # explicit Z hop and layer change from reading as an XY collision.
+        if z1 < global_max_z - 0.5 and (abs(dx) > 1e-9 or abs(dy) > 1e-9):
             collision_checks += 1
             peak, px, py = hm.rect_max(
                 min(x0, x1) - reach,
                 min(y0, y1) - reach,
                 max(x0, x1) + reach,
                 max(y0, y1) + reach,
+                near=(x1, y1),
             )
             gap = peak - z1
             if gap > 0.05:
@@ -684,7 +1361,10 @@ def simulate(
                             },
                             index,
                         )
-                    elif clearance < prof.safety_margin_mm:
+                    elif (
+                        clearance
+                        < prof.safety_margin_mm + _TIGHT_CLEARANCE_BAND_MM
+                    ):
                         add(
                             "TIGHT_CLEARANCE",
                             "WARN",
@@ -692,129 +1372,39 @@ def simulate(
                             px,
                             py,
                             z1,
-                            "Toolhead clearance is below the profile safety margin.",
+                            "Toolhead clearance is inside the warning band above "
+                            "the safety margin.",
                             "Raise the safety margin or reduce the duct reach "
                             "in the profile for this machine.",
                             {
                                 "clearance_mm": round(clearance, 2),
                                 "margin_mm": prof.safety_margin_mm,
+                                "band_mm": _TIGHT_CLEARANCE_BAND_MM,
                             },
                             index,
                         )
 
         # -- 2. floating / unsupported extrusion --------------------------
-        if is_extrude and distance > 0.0:
-            feature_text = feature_lower.get(mv.feature_type)
-            if feature_text is None:
-                feature_text = mv.feature_type.lower()
-                feature_lower[mv.feature_type] = feature_text
-            is_bridging_fill = (
-                "infill" in feature_text
-                or "top" in feature_text
-                or "solid" in feature_text
-                or "bridge" in feature_text
-                or "ironing" in feature_text
-            )
-            min_span = _FLOAT_BRIDGE_MAX_MM if is_bridging_fill else _FLOAT_MIN_RUN_MM
-            sup_r = 6 if is_bridging_fill else 1
-
-            if distance <= 3.0:
-                support = max(
-                    hm.local_max(x0, y0, sup_r),
-                    hm.local_max((x0 + x1) * 0.5, (y0 + y1) * 0.5, sup_r),
-                    hm.local_max(x1, y1, sup_r),
-                )
-                gap = z1 - support
-                if gap >= _FLOAT_MIN_GAP_MM:
-                    if float_run == 0.0:
-                        float_start = (x1, y1, z1, layer)
-                        float_gap = gap
-                    elif gap < float_gap:
-                        float_gap = gap
-                    float_run += distance
-                else:
-                    if float_run >= min_span and float_start is not None:
-                        add(
-                            "FLOATING_EXTRUSION",
-                            "FAIL",
-                            float_start[3],
-                            float_start[0],
-                            float_start[1],
-                            float_start[2],
-                            "Material is extruded in mid-air with no support below.",
-                            "Enable supports, add a support blocker, or orient the "
-                            "model so this span is shorter than 4 mm.",
-                            {
-                                "run_mm": round(float_run, 2),
-                                "gap_mm": round(float_gap, 2),
-                            },
-                            index,
-                        )
-                    float_run = 0.0
-                    float_start = None
-                    float_gap = 0.0
-            else:
-                n_sub = min(24, max(2, int(distance / 2.0)))
-                step_d = distance / n_sub
-                for s_i in range(n_sub):
-                    t_sub = (s_i + 0.5) / n_sub
-                    sx = x0 + dx * t_sub
-                    sy = y0 + dy * t_sub
-                    support = hm.local_max(sx, sy, sup_r)
-                    gap = z1 - support
-                    if gap >= _FLOAT_MIN_GAP_MM:
-                        if float_run == 0.0:
-                            float_start = (sx, sy, z1, layer)
-                            float_gap = gap
-                        elif gap < float_gap:
-                            float_gap = gap
-                        float_run += step_d
-                    else:
-                        if float_run >= min_span and float_start is not None:
-                            add(
-                                "FLOATING_EXTRUSION",
-                                "FAIL",
-                                float_start[3],
-                                float_start[0],
-                                float_start[1],
-                                float_start[2],
-                                "Material is extruded in mid-air with no support below.",
-                                "Enable supports, add a support blocker, or orient the "
-                                "model so this span is shorter than 4 mm.",
-                                {
-                                    "run_mm": round(float_run, 2),
-                                    "gap_mm": round(float_gap, 2),
-                                },
-                                index,
-                            )
-                        float_run = 0.0
-                        float_start = None
-                        float_gap = 0.0
+        # Charged per continuous span, not per move: see _build_spans and
+        # resolve_layer().  Nothing is measured here because support must be
+        # read before this layer is rastered.
 
         # -- 3. top surface ripple ----------------------------------------
+        # Exposure is decided after the whole file is rastered: a cell is a top
+        # surface when nothing is extruded above it.  Speed is the only input
+        # needed now, so collect candidates and resolve them at the end.
+        if (
+            is_extrude
+            and speed > top_limit
+            and len(top_candidates) < _TOP_CANDIDATE_CAP
+        ):
+            top_candidates.append((index, layer, x0, y0, x1, y1, z1, speed))
+
         if is_extrude:
             feature_text = feature_lower.get(mv.feature_type)
             if feature_text is None:
                 feature_text = mv.feature_type.lower()
                 feature_lower[mv.feature_type] = feature_text
-            is_top = (
-                "top" in feature_text
-                or "skin" in feature_text
-            ) and ("bottom" not in feature_text)
-            if is_top and speed > top_limit:
-                add(
-                    "TOP_SKIN_RIPPLE",
-                    "WARN",
-                    layer,
-                    x1,
-                    y1,
-                    z1,
-                    "Top surface printed above the ripple-free speed.",
-                    "Slow top surfaces to 90-100 mm/s or lower the flow for "
-                    "the top layer.",
-                    {"speed_mm_s": round(speed, 2), "limit": top_limit},
-                    index,
-                )
 
             # -- 8b. VFA ringing ------------------------------------------
             if vfa_lo <= speed <= vfa_hi and (
@@ -878,24 +1468,45 @@ def simulate(
             hm.raster(x0, y0, z0, x1, y1, z1)
             if z1 > global_max_z:
                 global_max_z = z1
+            # Cheap occupancy index for vision-label persistence only.  Both
+            # endpoints are stamped; a 4 mm cell is smaller than the smallest
+            # persistence radius, so endpoint sampling cannot miss a part.
+            for cx, cy in (
+                (int(x0 / _PERSIST_CELL_MM), int(y0 / _PERSIST_CELL_MM)),
+                (int(x1 / _PERSIST_CELL_MM), int(y1 / _PERSIST_CELL_MM)),
+            ):
+                previous = cell_last_layer.get((cx, cy))
+                if previous is None or layer > previous:
+                    cell_last_layer[(cx, cy)] = layer
 
     if current_layer >= 0:
         layer_times[current_layer] = layer_acc
 
-    if float_run >= _FLOAT_MIN_RUN_MM and float_start is not None:
-        add(
-            "FLOATING_EXTRUSION",
-            "FAIL",
-            float_start[3],
-            float_start[0],
-            float_start[1],
-            float_start[2],
-            "Material is extruded in mid-air with no support below.",
-            "Enable supports, add a support blocker, or orient the model so "
-            "this span is shorter than 4 mm.",
-            {"run_mm": round(float_run, 2), "gap_mm": round(float_gap, 2)},
-            None,
-        )
+    # ---- 2. floating / unsupported extrusion (post-pass) -------------------
+    # Every span of every layer has been charged exactly once, when its layer
+    # started, against material strictly below it.
+
+    # ---- 3. top surface ripple (post-pass) --------------------------------
+    # The height map is final here, so "nothing above this cell" is decidable.
+    for index, layer, cx0, cy0, cx1, cy1, cz, cand_speed in top_candidates:
+        if _top_exposed(hm, cx0, cy0, cx1, cy1, cz):
+            add(
+                "TOP_SKIN_RIPPLE",
+                "WARN",
+                layer,
+                cx1,
+                cy1,
+                cz,
+                "Top surface printed above the ripple-free speed.",
+                "Slow top surfaces to 90-100 mm/s or lower the flow for "
+                "the top layer.",
+                {
+                    "speed_mm_s": round(cand_speed, 2),
+                    "limit": top_limit,
+                    "exposure": "geometric",
+                },
+                index,
+            )
 
     # ---- 5. layer cooling ------------------------------------------------
 
@@ -950,6 +1561,12 @@ def simulate(
             )
 
     # ---- 4. adhesion and warp -------------------------------------------
+
+    # A brim is geometry: the first layer's footprint extends past the next
+    # layer's.  A comment can only speak when geometry cannot (one layer).
+    geometric_brim = _brim_from_layer_bbox(layer_bbox)
+    if geometric_brim is not None:
+        has_brim = geometric_brim
 
     height = parsed.max_z_mm or (layer_top_z.get(max(layer_top_z), 0.0) if layer_top_z else 0.0)
     if bbox_x1 > bbox_x0 and bbox_y1 > bbox_y0:
@@ -1138,25 +1755,37 @@ def simulate(
                 )
 
     # ---- 8c. chamber warp -------------------------------------------------
+    #
+    # Decided in round 2: this is conditional on part span for every
+    # high-shrink family.  An unconditional ABS warning made every ABS plate
+    # inadmissible under a strict ceiling, which is not a printability fact:
+    # a small ABS part is printed without a chamber all the time.  The same
+    # 150 mm span that governs PETG now governs ABS/ASA/PC/PA.
 
     warp_materials = ("ABS", "ASA", "PC", "PA")
-    if primary_family in warp_materials:
-        add(
-            "CHAMBER_WARP_RISK",
-            "WARN",
-            0,
-            None,
-            None,
-            None,
-            f"{primary_family} shrinks while cooling and needs a stable chamber.",
-            "Use an enclosure and let the chamber soak before the first layer.",
-            {"material": primary_family},
-            None,
-        )
-    elif primary_family == "PETG" and bbox_x1 > bbox_x0 and bbox_y1 > bbox_y0:
+    if (
+        (primary_family in warp_materials or primary_family == "PETG")
+        and bbox_x1 > bbox_x0
+        and bbox_y1 > bbox_y0
+    ):
         width = bbox_x1 - bbox_x0
         depth = bbox_y1 - bbox_y0
-        if width > 150.0 or depth > 150.0:
+        if width > _LARGE_PART_SPAN_MM or depth > _LARGE_PART_SPAN_MM:
+            if primary_family == "PETG":
+                message = "Large PETG part is prone to corner lift."
+                suggestion = (
+                    "Add a brim and keep the chamber above 25 C for the whole "
+                    "print."
+                )
+            else:
+                message = (
+                    f"Large {primary_family} part shrinks while cooling and "
+                    "needs a stable chamber."
+                )
+                suggestion = (
+                    "Use an enclosure and let the chamber soak before the "
+                    "first layer."
+                )
             add(
                 "CHAMBER_WARP_RISK",
                 "WARN",
@@ -1164,10 +1793,14 @@ def simulate(
                 (bbox_x0 + bbox_x1) / 2.0,
                 (bbox_y0 + bbox_y1) / 2.0,
                 height,
-                "Large PETG part is prone to corner lift.",
-                "Add a brim and keep the chamber above 25 C for the whole "
-                "print.",
-                {"width_mm": round(width, 2), "depth_mm": round(depth, 2)},
+                message,
+                suggestion,
+                {
+                    "material": primary_family,
+                    "width_mm": round(width, 2),
+                    "depth_mm": round(depth, 2),
+                    "span_limit_mm": _LARGE_PART_SPAN_MM,
+                },
                 None,
             )
 
@@ -1271,10 +1904,116 @@ def simulate(
                 None,
             )
 
+    # ---- 9. 3mf prime-tower overlap and slicer settings drift -----------
+
+    archive_meta = parsed.metadata.get("archive_meta")
+    if isinstance(archive_meta, dict):
+        fil_cols = archive_meta.get("filament_colour")
+        is_multicolor = (
+            (isinstance(fil_cols, list) and len(fil_cols) > 1)
+            or len(materials) > 1
+            or tool_swaps > 0
+        )
+
+        def _parse_first_float(val: object) -> float | None:
+            raw = val[0] if isinstance(val, list) and val else val
+            if raw is None:
+                return None
+            try:
+                num = float(str(raw).strip())
+            except (TypeError, ValueError):
+                return None
+            return num if math.isfinite(num) else None
+
+        def _rect_overlap(
+            ax0: float, ay0: float, ax1: float, ay1: float,
+            bx0: float, by0: float, bx1: float, by1: float,
+        ) -> tuple[float, float, float, float] | None:
+            ox0 = max(ax0, bx0)
+            oy0 = max(ay0, by0)
+            ox1 = min(ax1, bx1)
+            oy1 = min(ay1, by1)
+            if (ox1 - ox0) > 0.5 and (oy1 - oy0) > 0.5:
+                return (ox0, oy0, ox1, oy1)
+            return None
+
+        if is_multicolor and model_x1 > model_x0 and model_y1 > model_y0:
+            tower_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+            wx = _parse_first_float(archive_meta.get("wipe_tower_x"))
+            wy = _parse_first_float(archive_meta.get("wipe_tower_y"))
+            if wx is not None and wy is not None:
+                tw_raw = _parse_first_float(archive_meta.get("prime_tower_width"))
+                tw = max(8.0, tw_raw if tw_raw is not None else 35.0)
+                tower_boxes.append(("configured", (wx, wy, wx + tw, wy + tw)))
+            if pt_x1 > pt_x0 and pt_y1 > pt_y0:
+                tower_boxes.append(("gcode", (pt_x0, pt_y0, pt_x1, pt_y1)))
+
+            for source_tag, (tx0, ty0, tx1, ty1) in tower_boxes:
+                ov = _rect_overlap(tx0, ty0, tx1, ty1, model_x0, model_y0, model_x1, model_y1)
+                if ov is not None:
+                    ox0, oy0, ox1, oy1 = ov
+                    add(
+                        "PRIME_TOWER_OVERLAP",
+                        "FAIL",
+                        0,
+                        (ox0 + ox1) / 2.0,
+                        (oy0 + oy1) / 2.0,
+                        0.2,
+                        "Prime tower footprint overlaps the printed model.",
+                        "Move wipe_tower_x/wipe_tower_y outside the model and persist enable_prime_tower in different_settings_to_system.",
+                        {
+                            "source": source_tag,
+                            "enable_prime_tower": archive_meta.get("enable_prime_tower"),
+                            "tower_bbox": [round(tx0, 2), round(ty0, 2), round(tx1, 2), round(ty1, 2)],
+                            "model_bbox": [round(model_x0, 2), round(model_y0, 2), round(model_x1, 2), round(model_y1, 2)],
+                            "overlap_mm2": round((ox1 - ox0) * (oy1 - oy0), 1),
+                        },
+                        None,
+                    )
+                    break
+
+        drift_issues: list[str] = []
+        drift_metrics: dict[str, object] = {}
+
+        ept_val = archive_meta.get("enable_prime_tower", "1")
+        if isinstance(ept_val, list):
+            ept_val = ept_val[0] if ept_val else "1"
+        ept_raw = str(ept_val).strip().lower()
+        diff_list = archive_meta.get("different_settings_to_system")
+        diff_0 = str(diff_list[0]) if isinstance(diff_list, list) and diff_list else ""
+        diff_tokens = {tok.strip() for tok in diff_0.split(";") if tok.strip()}
+        if is_multicolor and ept_raw in ("0", "false") and "enable_prime_tower" not in diff_tokens:
+            drift_issues.append(
+                "enable_prime_tower is disabled without being listed in different_settings_to_system"
+            )
+            drift_metrics["enable_prime_tower"] = archive_meta.get("enable_prime_tower")
+            drift_metrics["different_settings_to_system_0"] = diff_0
+
+        if is_multicolor and tool_swaps > 0 and ept_raw in ("1", "true") and pt_x1 <= pt_x0:
+            drift_issues.append(
+                "enable_prime_tower is enabled for a multi-tool print without prime-tower moves in G-code"
+            )
+            drift_metrics["enable_prime_tower"] = archive_meta.get("enable_prime_tower")
+            drift_metrics["tool_swaps"] = tool_swaps
+
+        if drift_issues:
+            add(
+                "SLICER_PROJECT_SETTINGS_DRIFT",
+                "FAIL",
+                0,
+                None,
+                None,
+                None,
+                "; ".join(drift_issues) + ".",
+                "Persist overrides in different_settings_to_system[0] or switch print_settings_id to a user preset.",
+                drift_metrics,
+                None,
+            )
+
     if total_moves == 0:
         add(
             "NO_MOVES",
-            "WARN",
+            "FAIL",
             0,
             None,
             None,
@@ -1331,6 +2070,15 @@ def simulate(
 
     elapsed = time.perf_counter() - started
 
+    # ---- persistent vision labels (opt-in structure, findings untouched) ---
+    last_printed_layer = max(
+        cell_last_layer.values(),
+        default=max((finding.layer for finding in findings), default=0),
+    )
+    active_labels = _active_at_layer_ranges(
+        findings, cell_last_layer, last_printed_layer
+    )
+
     stats = {
         "material": primary,
         "materials": materials,
@@ -1358,6 +2106,7 @@ def simulate(
         verdict=verdict,
         profile_id=prof.id,
         source_name=parsed.source_name,
+        input_sha256=getattr(parsed, "source_sha256", "") or "",
         elapsed_s=elapsed,
         layer_count=parsed.layer_count,
         move_count=total_moves,
@@ -1373,7 +2122,178 @@ def simulate(
         bed_y_mm=prof.bed_y_mm,
         risk_points=risk_points,
         animation_trace=trace,
+        active_at_layer=active_labels,
     )
+
+
+def _active_at_layer_ranges(
+    findings: list[Finding],
+    cell_last_layer: dict[tuple[int, int], int],
+    last_printed_layer: int,
+) -> dict[str, list[list[int]]]:
+    """Return ``{code: [[start, end], ...]}`` for every camera-visible defect.
+
+    This never mutates ``findings``.  It answers a different question: for each
+    layer a defect is still visible, not only the layer that first reported it.
+    Codes outside :data:`CAMERA_VISIBLE_CODES` are skipped, so the structure can
+    never carry a label the camera cannot see.
+    """
+
+    if last_printed_layer < 0:
+        last_printed_layer = 0
+
+    radius_cells = {
+        code: max(1, round(radius / _PERSIST_CELL_MM))
+        for code, radius in (
+            (code, _PERSIST_RADIUS_BY_CODE.get(code, _PERSIST_RADIUS_MM))
+            for code in CAMERA_VISIBLE_CODES
+        )
+    }
+
+    spans: dict[str, list[list[int]]] = {}
+    for finding in findings:
+        code = finding.code
+        if code not in CAMERA_VISIBLE_CODES:
+            continue
+        policy = _PERSISTENCE_POLICY.get(code, "layer")
+        start = max(0, int(finding.layer))
+        if policy == "layer":
+            end = start
+        elif policy == "plate":
+            end = max(start, last_printed_layer)
+        else:  # geometry
+            end = start
+            if finding.x_mm is not None and finding.y_mm is not None:
+                cx = int(finding.x_mm / _PERSIST_CELL_MM)
+                cy = int(finding.y_mm / _PERSIST_CELL_MM)
+                reach = radius_cells[code]
+                for ox in range(-reach, reach + 1):
+                    for oy in range(-reach, reach + 1):
+                        cell_end = cell_last_layer.get((cx + ox, cy + oy))
+                        if cell_end is not None and cell_end > end:
+                            end = cell_end
+            else:
+                end = max(start, last_printed_layer)
+        if end < start:
+            end = start
+        spans.setdefault(code, []).append([start, end])
+
+    merged: dict[str, list[list[int]]] = {}
+    for code, ranges in spans.items():
+        ranges.sort()
+        joined: list[list[int]] = []
+        for start, end in ranges:
+            if joined and start <= joined[-1][1] + 1:
+                joined[-1][1] = max(joined[-1][1], end)
+            else:
+                joined.append([start, end])
+        merged[code] = joined
+    return dict(sorted(merged.items()))
+
+
+def active_at_layer_ranges(result: SimulationResult) -> dict[str, list[list[int]]]:
+    """Public accessor for the persistent ranges of one simulation result."""
+
+    return {code: [list(pair) for pair in ranges] for code, ranges in result.active_at_layer.items()}
+
+
+def emit_vision_label(
+    code: str,
+    layer: int,
+    *,
+    origin_layer: int | None = None,
+    severity: str = "",
+    x_mm: float | None = None,
+    y_mm: float | None = None,
+    z_mm: float | None = None,
+) -> dict:
+    """Build one vision label, or refuse when ``code`` has no camera signature.
+
+    The refusal is the point: thirteen of nineteen codes must never reach a
+    training set, so an ineligible code raises instead of returning a quietly
+    unusable label.
+    """
+
+    if code not in CAMERA_VISIBLE_CODES:
+        reason = _VISION_REFUSAL_REASON.get(code, _UNDECLARED_REFUSAL_REASON)
+        raise VisionLabelRefused(f"{code} cannot emit a vision label: {reason}")
+
+    origin = int(layer if origin_layer is None else origin_layer)
+    return {
+        "code": code,
+        "layer": int(layer),
+        "origin_layer": origin,
+        "persisted": int(layer) != origin,
+        "severity": severity,
+        "x_mm": x_mm,
+        "y_mm": y_mm,
+        "z_mm": z_mm,
+    }
+
+
+def vision_labels(result: SimulationResult) -> list[dict]:
+    """Flatten the persistent ranges into one label per active layer.
+
+    This is the structure a training pipeline opts into.  ``result.findings``
+    keeps its original contents and order; nothing here is deduplicated against
+    it.
+    """
+
+    anchors: dict[str, Finding] = {}
+    for finding in result.findings:
+        if finding.code in CAMERA_VISIBLE_CODES and finding.code not in anchors:
+            anchors[finding.code] = finding
+
+    labels: list[dict] = []
+    for code, ranges in sorted(result.active_at_layer.items()):
+        if code not in CAMERA_VISIBLE_CODES:
+            continue
+        anchor = anchors.get(code)
+        for start, end in ranges:
+            for layer in range(int(start), int(end) + 1):
+                labels.append(
+                    emit_vision_label(
+                        code,
+                        layer,
+                        origin_layer=int(start),
+                        severity=anchor.severity if anchor is not None else "",
+                        x_mm=anchor.x_mm if anchor is not None else None,
+                        y_mm=anchor.y_mm if anchor is not None else None,
+                        z_mm=(
+                            anchor.z_mm
+                            if anchor is not None and layer == int(start)
+                            else None
+                        ),
+                    )
+                )
+    labels.sort(key=lambda row: (row["layer"], row["code"]))
+    return labels
+
+
+def vision_label_manifest(result: SimulationResult) -> dict:
+    """Return the opt-in label manifest: allow-list, refusals, ranges, labels."""
+
+    labels = vision_labels(result)
+    per_layer: dict[int, list[str]] = {}
+    for label in labels:
+        per_layer.setdefault(label["layer"], []).append(label["code"])
+
+    return {
+        "schema": "printguard.vision_labels/v1",
+        "allowed_codes": sorted(CAMERA_VISIBLE_CODES),
+        "refused_codes": [
+            {"code": code, "reason": _VISION_REFUSAL_REASON.get(code, _UNDECLARED_REFUSAL_REASON)}
+            for code in sorted(VISION_REFUSED_CODES)
+        ],
+        "active_at_layer": {
+            code: [list(pair) for pair in ranges]
+            for code, ranges in sorted(result.active_at_layer.items())
+        },
+        "labels": labels,
+        "labels_by_layer": {layer: codes for layer, codes in sorted(per_layer.items())},
+        "label_count": len(labels),
+        "finding_count": len(result.findings),
+    }
 
 
 def _select_trace_indices(

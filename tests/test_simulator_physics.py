@@ -671,3 +671,114 @@ def test_coarse_stair_step_top_flags_coarse_shallow_slope_and_skips_fine():
 
     fine_sim = _simulate(_ramp_job(0.10), profile="bambu_p2s")
     assert not _has(fine_sim, "COARSE_STAIR_STEP_TOP")
+
+
+def _write_test_3mf(
+    dest: Path,
+    *,
+    project_settings: dict,
+    model_settings_xml: str = "<config/>",
+    tool_swap: bool = False,
+    zero_xy_deretract_at: tuple[float, float] | None = None,
+) -> Path:
+    import json
+    import zipfile
+
+    job = Job(feed=1200.0)
+    for idx in range(3):
+        if tool_swap and idx == 0:
+            job.raw("T0")
+        elif tool_swap and idx == 1:
+            job.raw("T1")
+        job.comment("CHANGE_LAYER")
+        job.z(round(LAYER_HEIGHT * (idx + 1), 3))
+        if zero_xy_deretract_at is not None and idx == 1:
+            zx, zy = zero_xy_deretract_at
+            job.travel(zx, zy)
+            job.comment("FEATURE: Outer wall")
+            job.e += 0.8
+            job.raw(f"G1 X{zx:.3f} Y{zy:.3f} E{job.e:.5f} F1200")
+        else:
+            job.comment("FEATURE: Outer wall")
+        job.square(180.0, feed=1200.0)
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Metadata/plate_1.gcode", job.text().encode("utf-8"))
+        zf.writestr("Metadata/project_settings.config", json.dumps(project_settings).encode("utf-8"))
+        zf.writestr("Metadata/model_settings.config", model_settings_xml.encode("utf-8"))
+    return dest
+
+
+def test_3mf_prime_tower_overlap_and_settings_drift_gates(tmp_path):
+    """3MF gates catch GUI prime-tower overlap and A1/A2 settings drift, while ignoring zero-XY deretractions."""
+
+    overlap_mf = _write_test_3mf(
+        tmp_path / "overlap.3mf",
+        project_settings={
+            "print_settings_id": "0.20mm Standard @BBL P2S",
+            "enable_prime_tower": "0",
+            "prime_tower_width": "35",
+            "wipe_tower_x": ["165"],
+            "wipe_tower_y": ["206.362"],
+            "different_settings_to_system": ["", "", ""],
+            "filament_colour": ["#8B9196", "#FFF144"],
+        },
+    )
+    sim_ov = _simulate(overlap_mf, profile="bambu_p2s")
+    assert _verdict(sim_ov) == "FAIL"
+    assert _has(sim_ov, "PRIME_TOWER_OVERLAP", severity="FAIL")
+    ov_findings = [f for f in sim_ov.findings if f.code == "PRIME_TOWER_OVERLAP"]
+    assert ov_findings[0].x_mm is not None and ov_findings[0].y_mm is not None and ov_findings[0].z_mm is not None
+    assert _has(sim_ov, "SLICER_PROJECT_SETTINGS_DRIFT", severity="FAIL")
+
+    drift_a1_mf = _write_test_3mf(
+        tmp_path / "drift_a1.3mf",
+        project_settings={
+            "print_settings_id": "0.20mm Standard @BBL P2S",
+            "enable_prime_tower": "0",
+            "prime_tower_width": "8",
+            "wipe_tower_x": ["244"],
+            "wipe_tower_y": ["244"],
+            "different_settings_to_system": ["", "", ""],
+            "filament_colour": ["#8B9196", "#FFF144"],
+        },
+    )
+    sim_a1 = _simulate(drift_a1_mf, profile="bambu_p2s")
+    assert _verdict(sim_a1) == "FAIL"
+    assert not _has(sim_a1, "PRIME_TOWER_OVERLAP")
+    assert _has(sim_a1, "SLICER_PROJECT_SETTINGS_DRIFT", severity="FAIL")
+
+    drift_a2_mf = _write_test_3mf(
+        tmp_path / "drift_a2.3mf",
+        project_settings={
+            "print_settings_id": "Custom Preset @BBL P2S",
+            "enable_prime_tower": "1",
+            "prime_tower_width": "8",
+            "wipe_tower_x": ["244"],
+            "wipe_tower_y": ["244"],
+            "different_settings_to_system": ["enable_prime_tower", "", ""],
+            "filament_colour": ["#8B9196", "#FFF144"],
+        },
+        tool_swap=True,
+    )
+    sim_a2 = _simulate(drift_a2_mf, profile="bambu_p2s")
+    assert _verdict(sim_a2) == "FAIL"
+    assert not _has(sim_a2, "PRIME_TOWER_OVERLAP")
+    assert _has(sim_a2, "SLICER_PROJECT_SETTINGS_DRIFT", severity="FAIL")
+
+    clean_mf = _write_test_3mf(
+        tmp_path / "clean.3mf",
+        project_settings={
+            "print_settings_id": "Custom Preset @BBL P2S",
+            "enable_prime_tower": "0",
+            "prime_tower_width": "8",
+            "wipe_tower_x": ["244"],
+            "wipe_tower_y": ["244"],
+            "different_settings_to_system": ["enable_prime_tower;prime_tower_width;wipe_tower_x;wipe_tower_y", "", ""],
+            "filament_colour": ["#8B9196", "#FFF144"],
+        },
+        zero_xy_deretract_at=(245.0, 245.0),
+    )
+    sim_ok = _simulate(clean_mf, profile="bambu_p2s")
+    assert not [f for f in sim_ok.findings if f.severity == "FAIL"]
+    assert not _has(sim_ok, "PRIME_TOWER_OVERLAP")
+    assert not _has(sim_ok, "SLICER_PROJECT_SETTINGS_DRIFT")
