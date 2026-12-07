@@ -85,7 +85,7 @@ fire without a slicer.
 | --- | --- | --- |
 | `clean_cube` | A clean 50 x 50 x 6 mm cube | PASS |
 | `floating_arch` | A 15 mm arch printed in mid-air at Z=15 mm | FAIL, `FLOATING_EXTRUSION` |
-| `gantry_crash` | A 32 mm tower hit by a low-Z cross-bed move | FAIL, `COLLISION_GANTRY` and `COLLISION_TOOLHEAD` |
+| `gantry_crash` | A 20 mm hollow frame and a 40 mm spire, hit by a low-Z cross-bed move on 15 layers | FAIL, `COLLISION_GANTRY` and `COLLISION_TOOLHEAD` |
 | `fast_dark_top_skin` | Top skin at 200 mm/s on dark filament | WARN, `TOP_SKIN_RIPPLE` |
 | `low_flush_petg` | PLA to PETG with 150 mm of purge (360 mm3) | FAIL, `LOW_FLUSH_POLYMER_MIX` |
 | `tall_tipover_spire` | A 12 x 12 x 76 mm spire printed fast | WARN, `SHORT_LAYER_COOL_TIME` and `BED_ADHESION_TIPOVER` |

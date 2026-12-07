@@ -31,6 +31,8 @@ import io
 import json
 import math
 import os
+import re
+import stat
 import zipfile
 import zlib
 from collections.abc import Iterable
@@ -41,10 +43,13 @@ __all__ = [
     "FlushEvent",
     "ParsedGcode",
     "load_gcode_or_3mf",
+    "load_all_3mf_plates",
     "parse_gcode",
     "parse_gcode_lines",
+    "sanitize_terminal_text",
     "FILAMENT_AREA_MM2",
     "MAX_UNCOMPRESSED_BYTES",
+    "MAX_LAYER_INDEX",
 ]
 
 #: Cross-sectional area of 1.75 mm filament, mm^2.
@@ -52,6 +57,26 @@ FILAMENT_AREA_MM2 = math.pi * (1.75 / 2.0) ** 2
 
 #: Default cap on how many bytes a single input may expand to.
 MAX_UNCOMPRESSED_BYTES = 120_000_000
+
+#: Maximum accepted ``;LAYER:<n>`` ordinal to prevent sparse-layer exhaustion.
+MAX_LAYER_INDEX = 100_000
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CTRL_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def sanitize_terminal_text(value: object) -> str:
+    """Strip ANSI escape sequences, C0/C1 controls, and bidi overrides."""
+    text = str(value if value is not None else "")
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = text.replace("\x1b", "")
+    text = re.sub(r"[\r\n\t]+", " ", text)
+    text = _CTRL_CHARS_RE.sub("", text)
+    return text
 
 _ARC_MAX_SEG_MM = 0.5
 _ARC_MAX_SEGMENTS = 64
@@ -146,7 +171,6 @@ class ParsedGcode:
     """Everything the simulator needs from one slice."""
 
     source_name: str = "<text>"
-    source_sha256: str = ""
     moves: list[Move] = field(default_factory=list)
     flush_events: list[FlushEvent] = field(default_factory=list)
     layer_count: int = 0
@@ -156,6 +180,13 @@ class ParsedGcode:
     nozzle_temp_c: float | None = None
     metadata: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    #: XY bounds of the 3MF object meshes when the archive carried them and
+    #: used no build transforms.  ``None`` means the simulator must derive the
+    #: model extent from the G-code instead.
+    model_bounds_xy: tuple[float, float, float, float] | None = None
+    #: Digest of the input bytes.  Appended last so the documented positional
+    #: field order (``source_name, moves, flush_events, ...``) is preserved.
+    source_sha256: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +229,31 @@ def _iter_bounded_stream_lines(
     tail = carry + decoder.decode(b"", final=True)
     if tail:
         yield tail[:-1] if tail.endswith("\r") else tail
+
+
+def _read_bounded_file_bytes(path: str | os.PathLike, max_bytes: int) -> bytes:
+    """Open ``path`` once, verify regular file + byte budget, and return immutable bytes."""
+    with open(path, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("input must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"input file is larger than the byte limit ({st.st_size} > {max_bytes})"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            block = stream.read(_STREAM_CHUNK)
+            if not block:
+                break
+            total += len(block)
+            if total > max_bytes:
+                raise ValueError(
+                    f"input file exceeds the byte limit while reading ({total} > {max_bytes})"
+                )
+            chunks.append(block)
+    return b"".join(chunks)
 
 
 def _sha256_file(path: str) -> str:
@@ -270,6 +326,161 @@ def _extract_archive_metadata(zf: zipfile.ZipFile) -> dict[str, object]:
     return archive_meta
 
 
+def _model_bounds_xy(zf) -> tuple[float, float, float, float] | None:
+    """XY bounds of the object meshes in a 3MF, or ``None`` when unusable.
+
+    A build transform means the raw vertex coordinates are not world
+    coordinates, so the caller must fall back to the G-code extent rather than
+    trust a number that has been moved.
+    """
+
+    candidates = [
+        name
+        for name in zf.namelist()
+        if name.lower().endswith(".model") and not name.endswith("/")
+    ]
+    if not candidates:
+        return None
+    try:
+        xml = zf.read(candidates[0]).decode("utf-8", "replace")
+    except (KeyError, RuntimeError, zlib.error, EOFError, OSError):
+        return None
+    if "transform=" in xml and "<item" in xml:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for match in re.finditer(r"<vertex\s+([^/>]*)/>", xml):
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', match.group(1)))
+        try:
+            xs.append(float(attrs["x"]))
+            ys.append(float(attrs["y"]))
+        except (KeyError, ValueError):
+            continue
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _inspect_zip_plates(
+    zf: zipfile.ZipFile, max_bytes: int
+) -> list[zipfile.ZipInfo]:
+    """Validate all ZIP members and return eligible plate ``ZipInfo`` entries."""
+    declared = 0
+    seen_names: set[str] = set()
+    seen_folded: set[str] = set()
+    plates: list[zipfile.ZipInfo] = []
+    fallback: list[zipfile.ZipInfo] = []
+    for info in zf.infolist():
+        _check_zip_member(info.filename)
+        norm = info.filename.replace("\\", "/")
+        folded = norm.casefold()
+        if norm in seen_names or folded in seen_folded:
+            raise ValueError(f"duplicate or ambiguous archive member: {info.filename!r}")
+        seen_names.add(norm)
+        seen_folded.add(folded)
+        if info.file_size < 0:
+            raise ValueError(f"invalid archive member size: {info.filename!r}")
+        declared += info.file_size
+        if declared > max_bytes:
+            raise ValueError(
+                "archive expands beyond the uncompressed byte limit "
+                f"({declared} > {max_bytes})"
+            )
+        base = norm.rsplit("/", 1)[-1]
+        if base.lower().endswith(".gcode"):
+            fallback.append(info)
+            if base.lower().startswith("plate_") and "/metadata/" in ("/" + norm.lower()):
+                plates.append(info)
+    candidates = plates or fallback
+    if not candidates:
+        raise ValueError("no .gcode entry found inside the archive")
+    return candidates
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile, info: zipfile.ZipInfo, budget: list[int]
+) -> bytes:
+    """Read one ``ZipInfo`` member strictly within remaining cumulative byte ``budget``."""
+    chunks: list[bytes] = []
+    read_total = 0
+    with zf.open(info) as fh:
+        while True:
+            block = fh.read(_STREAM_CHUNK)
+            if not block:
+                break
+            read_total += len(block)
+            budget[0] -= len(block)
+            if budget[0] < 0:
+                raise ValueError(
+                    "archive member expands beyond the uncompressed byte limit"
+                )
+            chunks.append(block)
+    return b"".join(chunks)
+
+
+def load_all_3mf_plates(
+    path_or_bytes: bytes | bytearray | str | os.PathLike,
+    *,
+    max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
+    source_name: str | None = None,
+    plate: str | None = None,
+) -> list[tuple[str, str, ParsedGcode]]:
+    """Parse every eligible plate in a 3MF archive (or one explicitly named ``plate``)."""
+    if isinstance(path_or_bytes, (bytes, bytearray)):
+        raw = bytes(path_or_bytes)
+        name = source_name or "<3mf_bytes>"
+    else:
+        raw = _read_bounded_file_bytes(path_or_bytes, max_uncompressed_bytes)
+        name = source_name or os.path.basename(os.fspath(path_or_bytes))
+    archive_sha = hashlib.sha256(raw).hexdigest()
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"not a readable 3MF/ZIP archive: {exc}") from exc
+
+    with zf:
+        candidates = _inspect_zip_plates(zf, max_uncompressed_bytes)
+        if plate is not None:
+            want = plate.replace("\\", "/")
+            matched = [info for info in candidates if info.filename.replace("\\", "/") == want]
+            if len(matched) != 1:
+                raise ValueError(f"requested 3MF plate not found: {plate!r}")
+            selected = matched
+        else:
+            selected = sorted(candidates, key=lambda item: item.filename.replace("\\", "/"))
+
+        archive_meta = _extract_archive_metadata(zf)
+        bounds = _model_bounds_xy(zf)
+        budget = [max_uncompressed_bytes]
+        results: list[tuple[str, str, ParsedGcode]] = []
+        for info in selected:
+            try:
+                member_bytes = _read_zip_member_bounded(zf, info, budget)
+            except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
+                raise ValueError(
+                    f"corrupt or invalid compressed 3MF member {info.filename!r}: {exc}"
+                ) from exc
+            member_sha = hashlib.sha256(member_bytes).hexdigest()
+            parsed = parse_gcode_lines(
+                _iter_bounded_stream_lines(
+                    io.BytesIO(member_bytes),
+                    max_uncompressed_bytes,
+                    "archive member expands beyond the uncompressed byte limit",
+                ),
+                source_name=name,
+                source_sha256=archive_sha,
+            )
+            parsed.metadata["archive_member"] = info.filename
+            parsed.metadata["archive_member_sha256"] = member_sha
+            if archive_meta:
+                parsed.metadata["archive_meta"] = archive_meta
+            if bounds is not None:
+                parsed.model_bounds_xy = bounds
+            results.append((info.filename, member_sha, parsed))
+        return results
+
+
 def _parse_zip_gcode(
     path_or_bio, max_bytes: int, source_name: str, source_sha256: str = ""
 ) -> ParsedGcode:
@@ -279,33 +490,12 @@ def _parse_zip_gcode(
         raise ValueError(f"not a readable 3MF/ZIP archive: {exc}") from exc
 
     with zf:
-        declared = 0
-        plates: list[tuple[int, str]] = []
-        fallback: list[tuple[int, str]] = []
-        for info in zf.infolist():
-            _check_zip_member(info.filename)
-            declared += max(0, info.file_size)
-            if declared > max_bytes:
-                raise ValueError(
-                    "archive expands beyond the uncompressed byte limit "
-                    f"({declared} > {max_bytes})"
-                )
-            base = info.filename.rsplit("/", 1)[-1]
-            if base.lower().endswith(".gcode"):
-                fallback.append((info.file_size, info.filename))
-                if base.lower().startswith("plate_") and "/metadata/" in (
-                    "/" + info.filename.lower()
-                ):
-                    plates.append((info.file_size, info.filename))
-
-        candidates = plates or fallback
-        if not candidates:
-            raise ValueError("no .gcode entry found inside the archive")
-        candidates.sort(reverse=True)
-        target = candidates[0][1]
+        candidates = _inspect_zip_plates(zf, max_bytes)
+        candidates.sort(key=lambda info: (info.file_size, info.filename), reverse=True)
+        target_info = candidates[0]
 
         try:
-            with zf.open(target) as fh:
+            with zf.open(target_info) as fh:
                 parsed = parse_gcode_lines(
                     _iter_bounded_stream_lines(
                         fh,
@@ -315,90 +505,75 @@ def _parse_zip_gcode(
                     source_name=source_name,
                     source_sha256=source_sha256,
                 )
+            parsed.metadata["archive_member"] = target_info.filename
             archive_meta = _extract_archive_metadata(zf)
             if archive_meta:
                 parsed.metadata["archive_meta"] = archive_meta
+            bounds = _model_bounds_xy(zf)
+            if bounds is not None:
+                parsed.model_bounds_xy = bounds
             return parsed
         except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
             raise ValueError(
-                f"corrupt or invalid compressed 3MF member {target!r}: {exc}"
+                f"corrupt or invalid compressed 3MF member {target_info.filename!r}: {exc}"
             ) from exc
 
 
-def _parse_file_gcode(path: str, max_bytes: int) -> ParsedGcode:
-    source_name = os.path.basename(path)
-    source_sha256 = _sha256_file(path)
-    lower = path.lower()
-    if lower.endswith(".3mf") or lower.endswith(".zip"):
-        return _parse_zip_gcode(path, max_bytes, source_name, source_sha256)
-    with open(path, "rb") as _head:
-        magic = _head.read(4)
-    if magic[:2] == b"PK":
-        return _parse_zip_gcode(path, max_bytes, source_name, source_sha256)
-
-    if lower.endswith(".gz") or magic[:2] == b"\x1f\x8b":
-        with gzip.open(path, "rb") as fh:
+def _parse_bytes_gcode(
+    raw: bytes, max_bytes: int, source_name: str, *, force_zip: bool = False, force_gz: bool = False
+) -> ParsedGcode:
+    digest = hashlib.sha256(raw).hexdigest()
+    if force_zip or raw[:2] == b"PK":
+        return _parse_zip_gcode(io.BytesIO(raw), max_bytes, source_name, digest)
+    if force_gz or raw[:2] == b"\x1f\x8b":
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as fh:
             return parse_gcode_lines(
                 _iter_bounded_stream_lines(
                     fh, max_bytes, "gcode expands beyond the byte limit"
                 ),
                 source_name=source_name,
-                source_sha256=source_sha256,
+                source_sha256=digest,
             )
-
-    size = os.path.getsize(path)
-    if size > max_bytes:
+    if len(raw) > max_bytes:
         raise ValueError(
-            f"gcode file is larger than the byte limit ({size} > {max_bytes})"
+            f"gcode bytes exceed the byte limit ({len(raw)} > {max_bytes})"
         )
-    with open(path, "rb") as fh:
-        return parse_gcode_lines(
-            _iter_bounded_stream_lines(
-                fh, max_bytes, "gcode file exceeds the byte limit while reading"
-            ),
-            source_name=source_name,
-            source_sha256=source_sha256,
-        )
+    return parse_gcode_lines(
+        _iter_bounded_stream_lines(
+            io.BytesIO(raw),
+            max_bytes,
+            "gcode bytes exceed the byte limit",
+        ),
+        source_name=source_name,
+        source_sha256=digest,
+    )
+
+
+def _parse_file_gcode(path: str, max_bytes: int) -> ParsedGcode:
+    source_name = os.path.basename(path)
+    raw = _read_bounded_file_bytes(path, max_bytes)
+    lower = path.lower()
+    return _parse_bytes_gcode(
+        raw,
+        max_bytes,
+        source_name,
+        force_zip=lower.endswith(".3mf") or lower.endswith(".zip"),
+        force_gz=lower.endswith(".gz"),
+    )
 
 
 def load_gcode_or_3mf(
-    path_or_text, *, max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES
+    path_or_text,
+    *,
+    max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
+    source_name: str | None = None,
 ) -> ParsedGcode:
-    """Parse raw gcode text, a ``.gcode`` file, or a ``.3mf`` archive.
-
-    ``.3mf`` files are ZIP archives; ``Metadata/plate_*.gcode`` is preferred and
-    any other ``*.gcode`` entry is used as a fallback.
-
-    Security
-    --------
-    * ZIP members with ``..``, a leading ``/`` or a drive letter are rejected.
-    * The declared uncompressed total and the streamed read are both capped by
-      ``max_uncompressed_bytes``.
-    * ``NaN`` / ``Inf`` coordinates raise :class:`ValueError`.
-    """
+    """Parse raw gcode text, a ``.gcode`` file, or a ``.3mf`` archive."""
 
     if isinstance(path_or_text, (bytes, bytearray)):
         raw = bytes(path_or_text)
-        if raw[:2] == b"PK":
-            return _parse_zip_gcode(
-                io.BytesIO(raw),
-                max_uncompressed_bytes,
-                "<3mf_bytes>",
-                hashlib.sha256(raw).hexdigest(),
-            )
-        if len(raw) > max_uncompressed_bytes:
-            raise ValueError(
-                f"gcode bytes exceed the byte limit ({len(raw)} > {max_uncompressed_bytes})"
-            )
-        return parse_gcode_lines(
-            _iter_bounded_stream_lines(
-                io.BytesIO(raw),
-                max_uncompressed_bytes,
-                "gcode bytes exceed the byte limit",
-            ),
-            source_name="<bytes>",
-            source_sha256=hashlib.sha256(raw).hexdigest(),
-        )
+        default_name = "<3mf_bytes>" if raw[:2] == b"PK" else "<bytes>"
+        return _parse_bytes_gcode(raw, max_uncompressed_bytes, source_name or default_name)
 
     if isinstance(path_or_text, os.PathLike):
         return _parse_file_gcode(os.fspath(path_or_text), max_uncompressed_bytes)
@@ -412,7 +587,7 @@ def load_gcode_or_3mf(
     )
     if looks_like_path and os.path.isfile(text):
         return _parse_file_gcode(text, max_uncompressed_bytes)
-    return parse_gcode(text, source_name="<text>")
+    return parse_gcode(text, source_name=source_name or "<text>")
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +598,7 @@ def load_gcode_or_3mf(
 def _merge_materials(materials: list[str], value: str) -> None:
     known = {m.upper() for m in materials}
     for part in value.replace('"', "").replace("'", "").split(";"):
-        item = part.strip()
+        item = sanitize_terminal_text(part).strip()
         if not item:
             continue
         if item.upper() not in known:
@@ -593,6 +768,7 @@ def parse_gcode_lines(
     pending_to: int | None = None
     last_swap_idx: int | None = None
     layer_count_seen = 0
+    observed_layers: set[int] = set()
     extrusion_seen = False
 
     append_move = moves.append
@@ -604,15 +780,23 @@ def parse_gcode_lines(
         if has_layer_marker:
             return
         has_layer_marker = True
-        for mv in moves:
+        # Retroactive promotion may only touch moves that precede the first
+        # extrusion.  A layer marker appended after model extrusion must not
+        # reclassify that extrusion as machine start-up: comments do not get
+        # to choose which physics runs.
+        first_extrude = next(
+            (i for i, mv in enumerate(moves) if mv.extrude_mm > 0.0), len(moves)
+        )
+        for i, mv in enumerate(moves):
             mv.layer = 0
-            if mv.feature_type != "End":
+            if i < first_extrude and mv.feature_type != "End":
                 mv.feature_type = "Start"
         for ev in flush_events:
             ev.layer = 0
         layer = -1
         layer_z = 0.0
         layer_count_seen = 0
+        observed_layers.clear()
         max_z = 0.0
         in_end = False
 
@@ -648,18 +832,29 @@ def parse_gcode_lines(
             raw_line = raw_line[:semi]
             if comment:
                 if comment.startswith("FEATURE:"):
-                    feature = comment[8:].strip() or "Unknown"
+                    raw_feature = sanitize_terminal_text(comment[8:]).strip() or "Unknown"
+                    if raw_feature.lower() in ("start", "end"):
+                        raw_feature = f"Label:{raw_feature}"
+                    feature = raw_feature
                     if "brim" in feature.lower():
                         has_brim = True
                 elif comment.startswith("TYPE:"):
-                    feature = comment[5:].strip() or "Unknown"
+                    raw_feature = sanitize_terminal_text(comment[5:]).strip() or "Unknown"
+                    if raw_feature.lower() in ("start", "end"):
+                        raw_feature = f"Label:{raw_feature}"
+                    feature = raw_feature
                     if "brim" in feature.lower():
                         has_brim = True
                 elif "CHANGE_LAYER" in comment or "LAYER_CHANGE" in comment:
                     _promote_to_marker_mode()
                     layer += 1
-                    if layer + 1 > layer_count_seen:
-                        layer_count_seen = layer + 1
+                    if layer > MAX_LAYER_INDEX:
+                        raise ValueError(
+                            f"layer index {layer} exceeds supported limit ({MAX_LAYER_INDEX})"
+                        )
+                    observed_layers.add(max(0, layer))
+                    if len(observed_layers) > layer_count_seen:
+                        layer_count_seen = len(observed_layers)
                     in_model = True
                     in_end = False
                 elif comment.startswith("LAYER:"):
@@ -668,10 +863,15 @@ def parse_gcode_lines(
                     except ValueError:
                         parsed_layer = None
                     if parsed_layer is not None:
+                        if parsed_layer > MAX_LAYER_INDEX:
+                            raise ValueError(
+                                f"layer index {parsed_layer} exceeds supported limit ({MAX_LAYER_INDEX})"
+                            )
                         _promote_to_marker_mode()
-                        layer = parsed_layer
-                        if parsed_layer + 1 > layer_count_seen:
-                            layer_count_seen = parsed_layer + 1
+                        layer = max(0, parsed_layer)
+                        observed_layers.add(layer)
+                        if len(observed_layers) > layer_count_seen:
+                            layer_count_seen = len(observed_layers)
                         in_model = True
                 elif comment.startswith("filament_type"):
                     if "=" in comment:
@@ -685,7 +885,7 @@ def parse_gcode_lines(
                     key, _, value = comment.partition("=")
                     key = key.strip()
                     if key in _META_KEYS:
-                        metadata[key] = value.strip()
+                        metadata[key] = sanitize_terminal_text(value).strip()
 
         if not raw_line:
             continue
@@ -799,8 +999,9 @@ def parse_gcode_lines(
                             layer += 1
                             layer_z = tz
                             in_model = True
-                            if layer + 1 > layer_count_seen:
-                                layer_count_seen = layer + 1
+                            observed_layers.add(layer)
+                            if len(observed_layers) > layer_count_seen:
+                                layer_count_seen = len(observed_layers)
 
                 if delta < 0.0:
                     retractions += 1
@@ -1066,7 +1267,7 @@ def parse_gcode_lines(
         metadata["materials_inferred"] = True
 
     if layer_count < 1 and moves:
-        layer_count = max((m.layer for m in moves), default=0) + 1
+        layer_count = len({m.layer for m in moves if m.layer >= 0}) or 1
 
     if not flush_events:
         metadata["flush_volume_reported"] = False

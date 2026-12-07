@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 from pathlib import Path
 
 FILAMENT_AREA_MM2 = 2.405
@@ -641,6 +642,41 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _engine_version() -> str:
+    """Package version, read at call time so compare can import early."""
+
+    try:
+        from . import __version__ as version
+    except Exception:  # pragma: no cover - only during a partial import
+        return "unknown"
+    return str(version)
+
+
+def canonical_digest(
+    *,
+    input_sha256: str,
+    profile_id: str,
+    grid_res_mm: float | None,
+) -> str:
+    """Stable receipt identity: input bytes plus engine and run settings.
+
+    Nothing here comes from the result object: ``elapsed_s`` and every other
+    wall-clock value are excluded by construction, so the same plate always
+    yields the same digest.
+    """
+
+    payload = {
+        "engine_version": _engine_version(),
+        "grid_res_mm": None if grid_res_mm is None else round(float(grid_res_mm), 6),
+        "input_sha256": str(input_sha256 or ""),
+        "profile_id": str(profile_id or ""),
+    }
+    blob = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _counts(findings: list[dict]) -> dict[str, int]:
     counts = {"info": 0, "warn": 0, "error": 0, "critical": 0, "total": 0}
     for finding in findings:
@@ -659,20 +695,42 @@ def _gate_receipt(
     exit_code: int,
     findings: list[dict],
     summary: str,
+    input_sha256: str | None = None,
+    input_sha256_status: str = "unavailable",
+    grid_res_mm: float | None = None,
+    profile_used: str | None = None,
+    scope: str | None = None,
+    evaluated_plates: list[dict] | None = None,
 ) -> dict:
     counts = _counts(findings)
-    return {
+    digest_source = sha if input_sha256 is None else input_sha256
+    resolved_profile = str(profile_used or profile or "")
+    receipt = {
         "schema": "printguard/gate/v1",
         "ok": decision != "BLOCK",
         "decision": decision,
         "exit_code": exit_code,
-        "input_sha256": sha,
+        "input_sha256": digest_source,
+        "input_sha256_status": input_sha256_status,
+        "engine_version": _engine_version(),
+        "grid_res_mm": grid_res_mm,
+        "canonical_sha256": canonical_digest(
+            input_sha256=digest_source,
+            profile_id=resolved_profile,
+            grid_res_mm=grid_res_mm,
+        ),
         "profile_id": profile,
+        "profile_used": resolved_profile,
         "max_risk": max_risk,
         "finding_counts": counts,
         "summary": summary,
         "findings": findings,
     }
+    if scope is not None:
+        receipt["scope"] = scope
+    if evaluated_plates is not None:
+        receipt["evaluated_plates"] = evaluated_plates
+    return receipt
 
 
 def admissibility_gate(
@@ -681,26 +739,66 @@ def admissibility_gate(
     profile: str = "bambu_p2s",
     max_risk: str = "warn",
     dark_filament: bool = False,
+    plate: str | None = None,
 ) -> dict:
-    """Return a deterministic admissibility receipt for one sliced file.
+    """Return a deterministic admissibility receipt bound to one immutable snapshot.
+
+    For 3MF archives, every eligible plate is simulated before issuing an
+    archive-wide verdict unless ``plate`` explicitly selects one named member.
 
     Exit codes: ``0`` pass/warn (within the permitted risk), ``3`` blocked,
     ``2`` error (unreadable input, simulator failure, bad argument).
     """
+    from .parser import (
+        MAX_UNCOMPRESSED_BYTES,
+        _read_bounded_file_bytes,
+        load_all_3mf_plates,
+        load_gcode_or_3mf,
+    )
+    from .simulator import simulate as _sim_fn
+
+    max_bytes = (
+        (load_gcode_or_3mf.__kwdefaults__ or {}).get(
+            "max_uncompressed_bytes", MAX_UNCOMPRESSED_BYTES
+        )
+    )
+
     is_raw = (
         hasattr(path, "findings")
+        or isinstance(path, (bytes, bytearray))
         or (isinstance(path, str) and ("\n" in path or len(path) > 512))
     )
     source = path if is_raw else Path(path)
+
+    input_sha = ""
+    input_sha_status = "unavailable"
+    snapshot_bytes: bytes | None = None
+    snapshot_name = "<bytes>"
+    read_error: Exception | None = None
+
     if isinstance(source, Path):
+        snapshot_name = source.name
         try:
-            sha = _sha256(source)
-        except OSError:
-            sha = ""
+            snapshot_bytes = _read_bounded_file_bytes(source, max_bytes)
+            input_sha = hashlib.sha256(snapshot_bytes).hexdigest()
+            input_sha_status = "file_bytes"
+        except (OSError, ValueError) as exc:
+            read_error = exc
+            input_sha = ""
+            input_sha_status = "unreadable"
+    elif isinstance(source, (bytes, bytearray)):
+        snapshot_bytes = bytes(source)
+        input_sha = hashlib.sha256(snapshot_bytes).hexdigest()
+        input_sha_status = "file_bytes"
     elif isinstance(source, str):
-        sha = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()
+        input_sha = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()
+        input_sha_status = "text_bytes"
     else:
-        sha = hashlib.sha256(repr(source).encode("utf-8", "replace")).hexdigest()
+        carried = getattr(source, "input_sha256", "") or ""
+        if carried:
+            input_sha = str(carried)
+            input_sha_status = "parsed_bytes"
+    sha = input_sha
 
     risk_name = str(max_risk).strip().lower()
     ceiling = _RISK_ALIASES.get(risk_name)
@@ -718,10 +816,63 @@ def admissibility_gate(
             exit_code=2,
             findings=[finding],
             summary=f"invalid max_risk {max_risk!r}",
+            input_sha256=input_sha,
+            input_sha256_status=input_sha_status,
         )
 
+    if read_error is not None:
+        finding = {
+            "code": "simulation_error",
+            "severity": "critical",
+            "message": f"{type(read_error).__name__}: {read_error}",
+        }
+        return _gate_receipt(
+            sha=sha,
+            profile=profile,
+            max_risk=risk_name,
+            decision="BLOCK",
+            exit_code=2,
+            findings=[finding],
+            summary="simulation error",
+            input_sha256=input_sha,
+            input_sha256_status=input_sha_status,
+        )
+
+    evaluated_plates: list[dict] | None = None
+    scope: str | None = None
+    sims: list[tuple[str | None, str | None, object]] = []
+
     try:
-        sim = _simulate(source, profile, dark_filament)
+        if snapshot_bytes is not None:
+            is_zip = (
+                snapshot_bytes[:2] == b"PK"
+                or (isinstance(source, Path) and source.suffix.lower() in (".3mf", ".zip"))
+            )
+            if is_zip:
+                loaded_plates = load_all_3mf_plates(
+                    snapshot_bytes,
+                    max_uncompressed_bytes=max_bytes,
+                    source_name=snapshot_name,
+                    plate=plate,
+                )
+                scope = "plate" if plate is not None else "archive"
+                for member_name, member_sha, parsed_plate in loaded_plates:
+                    sim_plate = _invoke_simulate(_sim_fn, parsed_plate, profile, dark_filament)
+                    sims.append((member_name, member_sha, sim_plate))
+            else:
+                if plate is not None:
+                    raise ValueError("plate selection is only supported for 3MF archives")
+                parsed_one = load_gcode_or_3mf(
+                    snapshot_bytes,
+                    max_uncompressed_bytes=max_bytes,
+                    source_name=snapshot_name,
+                )
+                sim_one = _invoke_simulate(_sim_fn, parsed_one, profile, dark_filament)
+                sims.append((None, None, sim_one))
+        else:
+            if plate is not None:
+                raise ValueError("plate selection requires a 3MF path or bytes")
+            sims.append((None, None, _simulate(source, profile, dark_filament)))
     except Exception as error:  # noqa: BLE001 - receipt must be deterministic
         finding = {
             "code": "simulation_error",
@@ -736,32 +887,94 @@ def admissibility_gate(
             exit_code=2,
             findings=[finding],
             summary="simulation error",
+            input_sha256=input_sha,
+            input_sha256_status=input_sha_status,
         )
 
-    findings = _normalised_findings(sim)
-    verdict = _verdict(sim)
-    level = _VERDICT_RANK.get(verdict, 1)
-    for finding in findings:
-        level = max(level, _SEVERITY_RANK.get(finding["severity"], 2))
+    # Verify input digest identity matches the exact evaluated snapshot.
+    for _member_name, _member_sha, sim_obj in sims:
+        sim_sha = getattr(sim_obj, "input_sha256", "") or ""
+        if snapshot_bytes is not None and sim_sha and sim_sha != input_sha:
+            finding = {
+                "code": "input_digest_mismatch",
+                "severity": "critical",
+                "message": "evaluated bytes digest does not match gate snapshot digest",
+            }
+            return _gate_receipt(
+                sha=sha,
+                profile=profile,
+                max_risk=risk_name,
+                decision="BLOCK",
+                exit_code=2,
+                findings=[finding],
+                summary="input digest mismatch",
+                input_sha256=input_sha,
+                input_sha256_status=input_sha_status,
+            )
 
-    if verdict == "BLOCK" or level > ceiling:
+    findings: list[dict] = []
+    worst_verdict = "PASS"
+    worst_level = 0
+    if scope is not None:
+        evaluated_plates = []
+    for member_name, member_sha, sim_obj in sims:
+        plate_findings = _normalised_findings(sim_obj)
+        plate_verdict = _verdict(sim_obj)
+        plate_level = _VERDICT_RANK.get(plate_verdict, 1)
+        for item in plate_findings:
+            if member_name is not None:
+                item = {**item, "plate": member_name}
+            findings.append(item)
+            plate_level = max(plate_level, _SEVERITY_RANK.get(item["severity"], 2))
+        if plate_level > worst_level or (
+            plate_verdict == "BLOCK" and worst_verdict != "BLOCK"
+        ):
+            worst_level = max(worst_level, plate_level)
+            worst_verdict = plate_verdict
+        if evaluated_plates is not None and member_name is not None:
+            evaluated_plates.append(
+                {
+                    "member": member_name,
+                    "sha256": member_sha or "",
+                    "verdict": plate_verdict,
+                    "finding_count": len(plate_findings),
+                }
+            )
+
+    findings.sort(
+        key=lambda item: (
+            -_SEVERITY_RANK.get(item["severity"], 2),
+            item.get("plate", ""),
+            item["code"],
+            item["message"],
+        )
+    )
+
+    if scope == "plate" and evaluated_plates:
+        # Bind plate-specific receipt directly to the single evaluated member digest.
+        input_sha = evaluated_plates[0]["sha256"]
+        input_sha_status = "plate_bytes"
+        sha = input_sha
+
+    first_sim = sims[0][2]
+    if worst_verdict == "BLOCK" or worst_level > ceiling:
         decision = "BLOCK"
         exit_code = 3
         summary = (
-            f"verdict {verdict.lower()}; "
+            f"verdict {worst_verdict.lower()}; "
             f"{len(findings)} finding(s) above permitted risk {risk_name!r}"
         )
-    elif level > 0:
+    elif worst_level > 0:
         decision = "WARN"
         exit_code = 0
         summary = (
-            f"verdict {verdict.lower()}; {len(findings)} finding(s) within "
+            f"verdict {worst_verdict.lower()}; {len(findings)} finding(s) within "
             f"permitted risk {risk_name!r}"
         )
     else:
         decision = "PASS"
         exit_code = 0
-        summary = f"verdict {verdict.lower()}; no findings"
+        summary = f"verdict {worst_verdict.lower()}; no findings"
 
     return _gate_receipt(
         sha=sha,
@@ -771,4 +984,10 @@ def admissibility_gate(
         exit_code=exit_code,
         findings=findings,
         summary=summary,
+        input_sha256=input_sha,
+        input_sha256_status=input_sha_status,
+        grid_res_mm=getattr(first_sim, "grid_res_mm", None),
+        profile_used=getattr(first_sim, "profile_id", "") or profile,
+        scope=scope,
+        evaluated_plates=evaluated_plates,
     )

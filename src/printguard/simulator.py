@@ -23,6 +23,7 @@ is already installed; every code path has a working pure-Python fallback.
 
 from __future__ import annotations
 
+import bisect
 import math
 import time
 from dataclasses import asdict, dataclass, field
@@ -75,6 +76,7 @@ CHECK_CODES = (
     "COARSE_STAIR_STEP_TOP",
     "PRIME_TOWER_OVERLAP",
     "SLICER_PROJECT_SETTINGS_DRIFT",
+    "GEOMETRY_BUDGET_EXCEEDED",
     "NO_MOVES",
 )
 
@@ -89,6 +91,7 @@ GLOBAL_CODES = frozenset(
         "RAPID_RETRACTION_HEAT_CREEP",
         "LOW_FLUSH_POLYMER_MIX",
         "SLICER_PROJECT_SETTINGS_DRIFT",
+        "GEOMETRY_BUDGET_EXCEEDED",
     }
 )
 
@@ -169,6 +172,7 @@ _VISION_REFUSAL_REASON = {
     "RAPID_RETRACTION_HEAT_CREEP": "no camera consequence; hotend jam risk hours later",
     "HIGH_PURGE_RATIO": "no camera consequence; purge happens off the bed",
     "VFA_RINGING_RISK": "no camera consequence at 480-720p",
+    "GEOMETRY_BUDGET_EXCEEDED": "job exceeded geometry sampling budget, no frame label",
     "NO_MOVES": "nothing is printed, so there is no frame to label",
 }
 
@@ -224,14 +228,9 @@ _MIN_FLUSH_MM3 = 700.0
 _TRACE_CAP = 8000
 _SEVERITY_RANK = {"FAIL": 3, "WARN": 2, "SWAP": 2, "INFO": 1}
 
-#: Arc-length spacing used to sample a merged extrusion span for support.
-#: Fixed in millimetres so the sample set depends on geometry, never on how a
-#: slicer chopped the same span into chords.
-_FLOAT_SAMPLE_MM = 0.5
-#: Hard cap on samples per merged span; spacing grows instead of dropping data.
-_FLOAT_MAX_SAMPLES = 8192
-#: Two extrusion moves join a span when their endpoints match to this tolerance.
-_SPAN_JOIN_EPS_MM = 1e-6
+#: Support is analysed per height-map cell.  The cell is the model's declared
+#: quantisation, not a hidden tolerance: a subdivision gap narrower than one
+#: cell leaves the same cells behind, and a wider gap is a real hole.
 #: Material within this distance of a span's own height is not "below" it.
 _SUPPORT_EPS_MM = 1e-6
 #: Heights closer than this are the same peak when picking a report point.
@@ -247,6 +246,16 @@ _CONTACT_RADIUS_MM = 1.0
 #: *bridged* gap rather than an opening.  Six millimetres is the widest gap
 #: between sparse-infill lines that a solid top routinely spans.
 _BRIDGE_RADIUS_MM = 6.0
+#: One bead.  Two deposited pieces closer than this are the same bead, so a
+#: 1 um non-extruding step cannot split a span.  This is a physical length
+#: (the extrusion width), not a raster phase: it does not move with the part.
+_FLOAT_JOIN_MM = 0.42
+#: Arc-length spacing for support sampling along a move.  It affects sampling
+#: density only; run length and connectivity are continuous.
+_FLOAT_SAMPLE_MM = 0.5
+MAX_VISION_LABELS = 50_000
+_MAX_MOVE_SAMPLES = 2000
+_MAX_JOB_GEOMETRY_SAMPLES = 5_000_000
 #: A first layer that reaches this far past the layer above is a brim.
 _BRIM_MIN_MM = 2.0
 #: TIGHT_CLEARANCE warns when the obstacle is outside the collision margin but
@@ -256,6 +265,16 @@ _BRIM_MIN_MM = 2.0
 _TIGHT_CLEARANCE_BAND_MM = 2.0
 #: The bbox span past which a high-shrink material needs a chamber.
 _LARGE_PART_SPAN_MM = 150.0
+#: A purge, wipe or park move lives just off the bed, not in another room.  A
+#: non-extruding move is only ever excused inside this envelope; anything
+#: further out is a real machine-bounds violation.
+_PARK_ENVELOPE_MM = 20.0
+#: An excursion closer than this to the model's in-bed extent is model
+#: geometry crossing the bed edge, not a purge line parked away from the part.
+#: The margin is deliberately generous: every millimetre here can only turn a
+#: would-be exclusion into a failure, so the error is always towards failing
+#: closed.
+_HOUSEKEEPING_LINK_MM = 10.0
 
 _SEV_ORDER = {"FAIL": 0, "WARN": 1, "SWAP": 1, "INFO": 2}
 
@@ -293,7 +312,6 @@ class SimulationResult:
     verdict: str = "PASS"
     profile_id: str = ""
     source_name: str = ""
-    input_sha256: str = ""
     elapsed_s: float = 0.0
     layer_count: int = 0
     move_count: int = 0
@@ -311,6 +329,10 @@ class SimulationResult:
     #: ``{code: [[start_layer, end_layer], ...]}``.  Opt-in: ``findings`` is
     #: unchanged, and ``to_dict`` omits this unless asked.
     active_at_layer: dict = field(default_factory=dict)
+    #: Digest of the input bytes.  Appended last so the documented positional
+    #: field order is preserved.
+    input_sha256: str = ""
+    observed_layers: list[int] = field(default_factory=list)
 
     def to_dict(
         self,
@@ -668,6 +690,51 @@ def _move_time(distance: float, speed: float, accel: float) -> float:
     return 2.0 * math.sqrt(distance / accel)
 
 
+def _clip_to_rect(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> tuple[float, float] | None:
+    """Parametric span of a segment inside a rectangle (Liang-Barsky).
+
+    Used only to measure a model's in-bed extent: a part that crosses the bed
+    edge still contributes the part of its path that is inside.
+    """
+
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - xmin),
+        (dx, xmax - x0),
+        (-dy, y0 - ymin),
+        (dy, ymax - y0),
+    ):
+        if p == 0.0:
+            if q < 0.0:
+                return None
+            continue
+        r = q / p
+        if p < 0.0:
+            if r > t1:
+                return None
+            if r > t0:
+                t0 = r
+        else:
+            if r < t0:
+                return None
+            if r < t1:
+                t1 = r
+    if t0 > t1:
+        return None
+    return (t0, t1)
+
+
 def _family(material: str) -> str:
     text = material.upper()
     for name in ("PETG", "PLA", "ABS", "ASA", "TPU", "PC"):
@@ -679,68 +746,272 @@ def _family(material: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Continuous-span analysis
+# Layer support analysis
 # ---------------------------------------------------------------------------
 
 
-class _Span:
-    """One maximal chain of contiguous extruding moves.
+def _group_by_layer(
+    indexed_moves,
+) -> dict[int, list[tuple[int, object]]]:
+    """Layer -> ``(file index, move)`` in file order, non-extruding moves kept.
 
-    ``points`` is the deposited polyline.  ``lengths[i]`` is the cumulative arc
-    length at ``points[i]`` so any arc-length position can be sampled without
-    caring how many G1 moves the slicer needed to draw it.
+    Takes ``(index, move)`` pairs so a caller can hand over a structurally
+    filtered window (model moves only) while the indices still point at the
+    original file order.  Travels are kept because the arc-length parameter has
+    to run continuously through them; they deposit nothing and are never
+    sampled for support.
     """
 
-    __slots__ = ("first_index", "layer", "lengths", "points", "total", "z")
+    grouped: dict[int, list[tuple[int, object]]] = {}
+    for index, mv in indexed_moves:
+        grouped.setdefault(mv.layer, []).append((index, mv))
+    return grouped
 
-    def __init__(self, layer: int, first_index: int) -> None:
-        self.points: list[tuple[float, float, float]] = []
-        self.lengths: list[float] = [0.0]
-        self.total = 0.0
-        self.layer = layer
-        self.first_index = first_index
-        self.z = 0.0
 
-    def append(self, point: tuple[float, float, float]) -> None:
-        if self.points:
-            px, py, _ = self.points[-1]
-            x, y, _ = point
-            self.total += math.hypot(x - px, y - py)
-            self.lengths.append(self.total)
-        else:
-            self.lengths = [0.0]
-        self.points.append(point)
-        self.z = point[2]
+def _layer_float_runs(
+    layer_moves,
+    hm: _HeightMap,
+    res: float,
+    contact_cells: int,
+    bridge_cells: int,
+    *,
+    budget: dict | None = None,
+) -> list[dict]:
+    """Unsupported runs along one layer's deposited path, in continuous space.
 
-    def at(self, distance: float) -> tuple[float, float, float]:
-        """Point at one arc-length position, rounded to the micrometre."""
+    Connectivity and run length are computed from the extrusion geometry, not
+    from the height-map raster: consecutive deposited pieces continue the same
+    run when the distance between them is at most ``_FLOAT_JOIN_MM`` (one bead
+    width), so a 1 um non-extruding step cannot split a span and a wider gap is
+    a genuine hole.  Distances are Euclidean, so translating the whole part by
+    any offset leaves every decision unchanged; the raster is used only to ask
+    whether material exists below a sample, and that map is rebuilt from the
+    same coordinates.
 
-        points = self.points
-        if len(points) == 1:
-            x, y, z = points[0]
-            return (round(x, 6), round(y, 6), round(z, 6))
-        lengths = self.lengths
-        lo = 0
-        hi = len(lengths) - 1
-        while lo < hi - 1:
-            mid = (lo + hi) // 2
-            if lengths[mid] <= distance:
-                lo = mid
-            else:
-                hi = mid
-        seg_len = lengths[hi] - lengths[lo]
-        if seg_len <= 0.0:
-            t = 0.0
-        else:
-            t = (distance - lengths[lo]) / seg_len
-            t = min(1.0, max(0.0, t))
-        x0, y0, z0 = points[lo]
-        x1, y1, z1 = points[hi]
-        return (
-            round(x0 + (x1 - x0) * t, 6),
-            round(y0 + (y1 - y0) * t, 6),
-            round(z0 + (z1 - z0) * t, 6),
+    Returns dicts with ``s_start``/``s_end`` (arc length through the layer),
+    ``length_mm``, ``gap``, ``bridged``, ``x``/``y``/``z`` (run start) and
+    ``index`` (first move of the run).
+    """
+
+    runs: list[dict] = []
+    current: dict | None = None
+    s = 0.0
+    previous_end: tuple[float, float] | None = None
+    last_point: tuple[float, float] | None = None
+    step = max(_FLOAT_SAMPLE_MM, res)
+
+    def close() -> None:
+        nonlocal current
+        if current is not None:
+            runs.append(current)
+            current = None
+
+    for index, mv in layer_moves:
+        x0, y0, z0 = mv.x0, mv.y0, mv.z0
+        x1, y1, z1 = mv.x1, mv.y1, mv.z1
+        finite = all(
+            math.isfinite(value) for value in (x0, y0, z0, x1, y1, z1)
         )
+        if not finite:
+            close()
+            last_point = None
+            previous_end = None
+            continue
+        if previous_end is not None:
+            s += math.hypot(x0 - previous_end[0], y0 - previous_end[1])
+        previous_end = (x1, y1)
+
+        length = math.hypot(x1 - x0, y1 - y0)
+        # No feature-tag filter here: the caller hands over the structural
+        # model window, so a mis-tagged move cannot hide from the physics.
+        depositing = (
+            mv.extrude_mm > 0.0
+            and length > 0.0
+            and max(abs(x0), abs(y0), abs(z0), abs(x1), abs(y1), abs(z1)) <= 1e6
+        )
+        if depositing:
+            pad = max(_PARK_ENVELOPE_MM, bridge_cells * res + 2.0)
+            span = _clip_to_rect(
+                x0, y0, x1, y1,
+                -pad, -pad, hm.nx * res + pad, hm.ny * res + pad,
+            )
+            if span is None:
+                close()
+                last_point = (x1, y1)
+                s += length
+                continue
+            t0, t1 = span
+            sx0 = x0 + (x1 - x0) * t0
+            sy0 = y0 + (y1 - y0) * t0
+            sx1 = x0 + (x1 - x0) * t1
+            sy1 = y0 + (y1 - y0) * t1
+            seg_len = math.hypot(sx1 - sx0, sy1 - sy0)
+            steps = min(max(1, math.ceil(seg_len / step)), _MAX_MOVE_SAMPLES)
+            if budget is not None:
+                budget["used"] += steps + 1
+                if budget["used"] > budget["limit"]:
+                    budget["exceeded"] = True
+                    close()
+                    break
+            dx = sx1 - sx0
+            dy = sy1 - sy0
+            s_base = s + length * t0
+            for k in range(steps + 1):
+                t = k / steps
+                px = sx0 + dx * t
+                py = sy0 + dy * t
+                s_at = s_base + seg_len * t
+
+                if k == 0 and last_point is not None:
+                    # Only a move boundary can be a break: samples inside one
+                    # deposited move are the same bead by construction.
+                    gap = math.hypot(px - last_point[0], py - last_point[1])
+                    if current is not None and gap > _FLOAT_JOIN_MM:
+                        close()
+
+                if hm.is_supported(px, py, contact_cells, z1):
+                    close()
+                    continue
+
+                gap_mm = z1 - hm.support_below(px, py, bridge_cells, z1)
+                bridged = hm.is_supported(px, py, bridge_cells, z1)
+                if current is None:
+                    current = {
+                        "s_start": s_at,
+                        "s_end": s_at,
+                        "gap": gap_mm,
+                        "bridged": bridged,
+                        "x": px,
+                        "y": py,
+                        "z": z1,
+                        "index": index,
+                    }
+                else:
+                    current["s_end"] = s_at
+                    current["gap"] = min(current["gap"], gap_mm)
+                    current["bridged"] = current["bridged"] and bridged
+            last_point = (x1, y1)
+        s += length
+
+    close()
+    for run in runs:
+        run["length_mm"] = run["s_end"] - run["s_start"]
+    return runs
+
+
+def _thin_wall_runs(
+    layer_moves,
+    res,
+    thin_cells,
+    step,
+    *,
+    bed_x_mm: float = 1000.0,
+    bed_y_mm: float = 1000.0,
+    budget: dict | None = None,
+):
+    """Thin-wall runs along the deposited path, in continuous coordinates.
+
+    Cell adjacency would merge separate beads across a real gap whenever the
+    raster phase happens to put them in neighbouring cells, which makes the
+    verdict a function of where the part sits.  Walking the path instead keeps
+    the same one-bead join rule as the floating check: a run is a stretch of
+    deposited path whose cells are thin, and it survives only a gap narrower
+    than ``_FLOAT_JOIN_MM``.
+    """
+
+    runs: list[dict] = []
+    for _layer, moves in layer_moves.items():
+        if budget is not None and budget.get("exceeded"):
+            break
+        current: dict | None = None
+        s = 0.0
+        previous_end: tuple[float, float] | None = None
+        last_point: tuple[float, float] | None = None
+        for _index, mv in moves:
+            x0, y0, z0 = mv.x0, mv.y0, mv.z0
+            x1, y1, z1 = mv.x1, mv.y1, mv.z1
+            if not all(
+                math.isfinite(value) for value in (x0, y0, z0, x1, y1, z1)
+            ):
+                current = None
+                previous_end = None
+                last_point = None
+                continue
+            if previous_end is not None:
+                s += math.hypot(x0 - previous_end[0], y0 - previous_end[1])
+            previous_end = (x1, y1)
+            length = math.hypot(x1 - x0, y1 - y0)
+            # No feature-tag filter: the caller hands over the structural
+            # model window, so a mis-tagged move cannot hide from the physics.
+            depositing = (
+                mv.extrude_mm > 0.0
+                and length > 0.0
+                and max(abs(x0), abs(y0), abs(z0), abs(x1), abs(y1), abs(z1)) <= 1e6
+            )
+            if depositing:
+                span = _clip_to_rect(x0, y0, x1, y1, 0.0, 0.0, bed_x_mm, bed_y_mm)
+                if span is None:
+                    if current is not None:
+                        runs.append(current)
+                        current = None
+                    last_point = (x1, y1)
+                    s += length
+                    continue
+                t0, t1 = span
+                sx0 = x0 + (x1 - x0) * t0
+                sy0 = y0 + (y1 - y0) * t0
+                sx1 = x0 + (x1 - x0) * t1
+                sy1 = y0 + (y1 - y0) * t1
+                seg_len = math.hypot(sx1 - sx0, sy1 - sy0)
+                steps = min(max(1, math.ceil(seg_len / step)), _MAX_MOVE_SAMPLES)
+                if budget is not None:
+                    budget["used"] += steps + 1
+                    if budget["used"] > budget["limit"]:
+                        budget["exceeded"] = True
+                        if current is not None:
+                            runs.append(current)
+                            current = None
+                        break
+                dx = sx1 - sx0
+                dy = sy1 - sy0
+                s_base = s + length * t0
+                for k in range(steps + 1):
+                    t = k / steps
+                    px = sx0 + dx * t
+                    py = sy0 + dy * t
+                    s_at = s_base + seg_len * t
+                    if k == 0 and last_point is not None:
+                        if current is not None and math.hypot(
+                            px - last_point[0], py - last_point[1]
+                        ) > _FLOAT_JOIN_MM:
+                            runs.append(current)
+                            current = None
+                    cell = (int(px / res), int(py / res))
+                    if cell not in thin_cells:
+                        if current is not None:
+                            runs.append(current)
+                            current = None
+                        continue
+                    if current is None:
+                        current = {
+                            "s_start": s_at,
+                            "s_end": s_at,
+                            "x": px,
+                            "y": py,
+                            "cells": 1,
+                            "z": z1,
+                        }
+                    else:
+                        current["s_end"] = s_at
+                        current["cells"] += 1
+                        current["z"] = max(current["z"], z1)
+                last_point = (x1, y1)
+            s += length
+        if current is not None:
+            runs.append(current)
+    for run in runs:
+        run["length_mm"] = run["s_end"] - run["s_start"]
+    return runs
 
 
 def _top_exposed(
@@ -794,135 +1065,6 @@ def _brim_from_layer_bbox(layer_bbox: dict[int, list[float]]) -> bool | None:
     return extension >= _BRIM_MIN_MM - 1e-9
 
 
-def _build_spans(moves) -> dict[int, list[_Span]]:
-    """Merge contiguous collinear-or-not extrusion moves into maximal spans.
-
-    Chain boundaries are physical: a travel, a retraction, a Z change, a tool
-    change, or a non-extruding move ends the chain.  Nothing here looks at a
-    ``;TYPE:`` label, and nothing counts chords.
-    """
-
-    spans: dict[int, list[_Span]] = {}
-    for index, mv in enumerate(moves):
-        if mv.extrude_mm <= 0.0:
-            continue
-        if mv.feature_type == "Start" or mv.feature_type == "End":
-            continue
-        x0, y0, z0 = mv.x0, mv.y0, mv.z0
-        x1, y1, z1 = mv.x1, mv.y1, mv.z1
-        if not all(
-            math.isfinite(value) for value in (x0, y0, z0, x1, y1, z1)
-        ):
-            continue
-        if max(abs(x0), abs(y0), abs(z0), abs(x1), abs(y1), abs(z1)) > 1e6:
-            continue
-        if math.hypot(x1 - x0, y1 - y0) <= 0.0:
-            continue
-
-        bucket = spans.setdefault(mv.layer, [])
-        joined = False
-        if bucket:
-            span = bucket[-1]
-            last_x, last_y, last_z = span.points[-1]
-            if (
-                abs(last_x - x0) <= _SPAN_JOIN_EPS_MM
-                and abs(last_y - y0) <= _SPAN_JOIN_EPS_MM
-                and abs(last_z - z0) <= _SPAN_JOIN_EPS_MM
-            ):
-                span.append((x1, y1, z1))
-                joined = True
-        if not joined:
-            span = _Span(mv.layer, index)
-            span.append((x0, y0, z0))
-            span.append((x1, y1, z1))
-            bucket.append(span)
-    return spans
-
-
-def _sample_span(
-    span: _Span, min_step_mm: float
-) -> tuple[float, list[tuple[float, float, float]]]:
-    """Return ``(spacing, points)`` for one span, independent of chord count."""
-
-    total = span.total
-    if total <= 0.0:
-        return (min_step_mm, [])
-    step = max(_FLOAT_SAMPLE_MM, float(min_step_mm))
-    if total / step > _FLOAT_MAX_SAMPLES:
-        step = total / _FLOAT_MAX_SAMPLES
-    count = math.ceil(total / step)
-    points = [span.at(min(total, k * step)) for k in range(count + 1)]
-    return (step, points)
-
-
-def _span_support_runs(
-    span: _Span,
-    contact_supported,
-    bridge_supported,
-    support_at,
-    min_step_mm: float = _FLOAT_SAMPLE_MM,
-) -> list[dict]:
-    """Unsupported arc-length runs along one merged span.
-
-    A run is a maximal stretch with no *contact* support: nothing under the
-    path within a line width.  Such a stretch is a defect only when it also
-    crosses an opening, that is, when some sample in it has no material within
-    the bridge radius either.  A solid top printed across sparse infill has no
-    contact under each line but is bridged for its whole length, so it stays
-    quiet; a 15 mm bridge between two pillars has an open middle and fails.
-
-    ``contact_supported`` and ``bridge_supported`` both take ``(x, y, z)``.
-    ``support_at`` returns the tallest material strictly below ``z``.
-
-    Runs are measured in arc length, so a 40 mm gap is 40 mm whether it
-    arrives as one move, ten 4 mm chords, or twenty 2 mm chords.
-    """
-
-    step, points = _sample_span(span, min_step_mm)
-    if len(points) < 2:
-        return []
-    total = span.total
-    flags = [not contact_supported(px, py, pz) for px, py, pz in points]
-
-    runs: list[dict] = []
-    index = 0
-    count = len(points)
-    while index < count:
-        if not flags[index]:
-            index += 1
-            continue
-        start = index
-        while index < count and flags[index]:
-            index += 1
-        end = index
-        run_start = min(total, start * step)
-        run_end = min(total, end * step)
-        if run_end - run_start < _FLOAT_MIN_RUN_MM:
-            continue
-        bridged = True
-        for px, py, pz in points[start:end]:
-            if not bridge_supported(px, py, pz):
-                bridged = False
-                break
-        if bridged:
-            continue
-        min_gap = 0.0
-        for px, py, pz in points[start:end]:
-            min_gap = max(min_gap, pz - support_at(px, py, pz))
-        point = points[start]
-        runs.append(
-            {
-                "start_mm": run_start,
-                "length_mm": run_end - run_start,
-                "gap_mm": min_gap,
-                "anchored": start > 0 and end < count,
-                "point": point,
-            }
-        )
-    return runs
-
-
-
 # ---------------------------------------------------------------------------
 # Simulator
 # ---------------------------------------------------------------------------
@@ -973,6 +1115,212 @@ def simulate(
 
     hm = _HeightMap(prof.bed_x_mm, prof.bed_y_mm, res)
     bx0, by0, bx1, by1 = prof.usable_bounds_xy()
+
+    # ---- machine housekeeping versus model geometry ----------------------
+    # A purge, prime, wipe or park move is not a model violation.  The model
+    # extent is the 3MF object bounds when the archive carried usable ones,
+    # otherwise the bounding box of the extrudes that land inside the usable
+    # bed (segments clipped to the bed, so a part crossing the edge still
+    # contributes its in-bed portion).  Only an excursion outside that extent
+    # by more than _HOUSEKEEPING_LINK_MM is excluded; anything closer is model
+    # geometry and stays a violation.
+    _HOUSEKEEPING_WORDS = ("prime tower", "flush", "wipe")
+    model_bounds = parsed.model_bounds_xy
+    _ext_x0 = _ext_y0 = float("inf")
+    _ext_x1 = _ext_y1 = float("-inf")
+    for _mv in moves:
+        if _mv.extrude_mm <= 0.0 or _mv.feature_type in ("Start", "End"):
+            continue
+        if not all(
+            math.isfinite(v) for v in (_mv.x0, _mv.y0, _mv.x1, _mv.y1)
+        ):
+            continue
+        _points = ((_mv.x1, _mv.y1), (_mv.x0, _mv.y0))
+        if not (
+            bx0 - 0.05 <= _mv.x1 <= bx1 + 0.05
+            and by0 - 0.05 <= _mv.y1 <= by1 + 0.05
+        ):
+            _points = ()
+            _span = _clip_to_rect(
+                _mv.x0, _mv.y0, _mv.x1, _mv.y1, bx0, by0, bx1, by1
+            )
+            if _span is not None:
+                _t0, _t1 = _span
+                _dx = _mv.x1 - _mv.x0
+                _dy = _mv.y1 - _mv.y0
+                _points = (
+                    (_mv.x0 + _dx * _t0, _mv.y0 + _dy * _t0),
+                    (_mv.x0 + _dx * _t1, _mv.y0 + _dy * _t1),
+                )
+        for _px, _py in _points:
+            _ext_x0 = min(_ext_x0, _px)
+            _ext_y0 = min(_ext_y0, _py)
+            _ext_x1 = max(_ext_x1, _px)
+            _ext_y1 = max(_ext_y1, _py)
+    _derived = (
+        (_ext_x0, _ext_y0, _ext_x1, _ext_y1) if _ext_x0 <= _ext_x1 else None
+    )
+    if model_bounds is not None and _derived is not None:
+        # A slicer may arrange a plate after export, so archive coordinates and
+        # G-code coordinates can disagree.  Trust the archive only when the
+        # in-bed path actually lies inside it; otherwise the G-code wins.
+        _link = _HOUSEKEEPING_LINK_MM
+        if not (
+            model_bounds[0] - _link <= _derived[0]
+            and model_bounds[1] - _link <= _derived[1]
+            and _derived[2] <= model_bounds[2] + _link
+            and _derived[3] <= model_bounds[3] + _link
+        ):
+            model_bounds = _derived
+    if model_bounds is None:
+        model_bounds = _derived
+
+    # ---- structural Start/End window --------------------------------------
+    # A comment must never decide which physics runs, so model membership is
+    # positional in the move stream, not a feature tag: the model is the run
+    # from the first to the last extrusion whose segment touches the usable
+    # bed.  Everything outside that window is machine start or end by
+    # construction, whatever a marker says.  If no extrusion touches the bed
+    # the whole file is treated as model, so an out-of-bed part still fails.
+    # The part's area comes from the layers above the first, so a lead-in
+    # prime line lying at the plate edge on the first layer cannot define the
+    # part; a single-layer plate has no upper layers, so nothing is excluded.
+    extrusion_layers = sorted(
+        {
+            mv.layer
+            for mv in moves
+            if mv.extrude_mm > 0.0 and math.isfinite(mv.x1) and math.isfinite(mv.y1)
+        }
+    )
+    upper_bounds: tuple[float, float, float, float] | None = None
+    if len(extrusion_layers) > 1:
+        first_layer = extrusion_layers[0]
+        ux0 = uy0 = float("inf")
+        ux1 = uy1 = float("-inf")
+        for mv in moves:
+            if mv.layer <= first_layer or mv.extrude_mm <= 0.0:
+                continue
+            if not (math.isfinite(mv.x1) and math.isfinite(mv.y1)):
+                continue
+            ux0 = min(ux0, mv.x1)
+            uy0 = min(uy0, mv.y1)
+            ux1 = max(ux1, mv.x1)
+            uy1 = max(uy1, mv.y1)
+        if ux0 <= ux1:
+            upper_bounds = (ux0, uy0, ux1, uy1)
+
+    def in_part_area(x: float, y: float) -> bool:
+        if upper_bounds is None:
+            return True
+        margin = _HOUSEKEEPING_LINK_MM
+        return (
+            upper_bounds[0] - margin <= x <= upper_bounds[2] + margin
+            and upper_bounds[1] - margin <= y <= upper_bounds[3] + margin
+        )
+
+    first_model_index: int | None = None
+    last_model_index: int | None = None
+    for index, mv in enumerate(moves):
+        if mv.extrude_mm <= 0.0:
+            continue
+        if not all(
+            math.isfinite(value) for value in (mv.x0, mv.y0, mv.x1, mv.y1)
+        ):
+            continue
+        if (
+            _clip_to_rect(
+                mv.x0, mv.y0, mv.x1, mv.y1, bx0, by0, bx1, by1
+            )
+            is None
+        ):
+            continue
+        if not (in_part_area(mv.x1, mv.y1) or in_part_area(mv.x0, mv.y0)):
+            continue
+        if first_model_index is None:
+            first_model_index = index
+        last_model_index = index
+    if first_model_index is None:
+        first_model_index, last_model_index = 0, len(moves) - 1
+
+    housekeeping_log: list[dict] = []
+    housekeeping_counts: dict[str, int] = {}
+    housekeeping_total = 0
+
+    def within_travel_envelope(x: float, y: float, z: float) -> bool:
+        """True when a point is on the machine, not in impossible territory."""
+
+        margin = _PARK_ENVELOPE_MM
+        return (
+            -margin <= x <= prof.bed_x_mm + margin
+            and -margin <= y <= prof.bed_y_mm + margin
+            and -0.5 <= z <= prof.usable_z_mm + 0.05
+        )
+
+    def housekeeping_reason(
+        x: float, y: float, feature: str, segment_in_bed: bool
+    ) -> str | None:
+        """Why this move is machine housekeeping, or ``None`` for model geometry.
+
+        Geometric criteria are authoritative: any segment touching the usable
+        bed or within ``_HOUSEKEEPING_LINK_MM`` of ``model_bounds`` is NEVER
+        excused regardless of file comments.  Feature text is descriptive only.
+        """
+
+        if segment_in_bed:
+            return None
+        if model_bounds is None:
+            return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        link = _HOUSEKEEPING_LINK_MM
+        if (
+            model_bounds[0] - link <= x <= model_bounds[2] + link
+            and model_bounds[1] - link <= y <= model_bounds[3] + link
+        ):
+            return None
+        text = feature.lower()
+        for word in _HOUSEKEEPING_WORDS:
+            if word in text:
+                return word
+        return "outside_model_extent"
+
+    def outside_bed(x: float, y: float, z: float, extruding: bool) -> bool:
+        """True when a point is outside the usable area or the machine bounds."""
+
+        usable = extruding and (
+            x < bx0 - 0.05
+            or x > bx1 + 0.05
+            or y < by0 - 0.05
+            or y > by1 + 0.05
+            or z > prof.usable_z_mm + 0.05
+        )
+        machine = (
+            x < -5.0
+            or x > prof.bed_x_mm + 5.0
+            or y < -5.0
+            or y > prof.bed_y_mm + 5.0
+            or z < -0.5
+            or z > prof.usable_z_mm + 0.05
+        )
+        return usable or machine
+
+    def record_housekeeping(
+        code: str, x: float, y: float, z: float, layer: int, reason: str
+    ) -> None:
+        nonlocal housekeeping_total
+        housekeeping_total += 1
+        housekeeping_counts[reason] = housekeeping_counts.get(reason, 0) + 1
+        if len(housekeeping_log) < 20:
+            housekeeping_log.append(
+                {
+                    "code": code,
+                    "layer": int(layer),
+                    "x": round(x, 2),
+                    "y": round(y, 2),
+                    "z": round(z, 2),
+                    "reason": reason,
+                }
+            )
 
     gantry_zone = next((zone for zone in prof.zones if zone.name == "x_gantry"), None)
     gantry_dz = gantry_zone.z_min_mm if gantry_zone is not None else 25.0
@@ -1073,6 +1421,10 @@ def simulate(
     bbox_y0 = float("inf")
     bbox_x1 = float("-inf")
     bbox_y1 = float("-inf")
+    any_bbox_x0 = float("inf")
+    any_bbox_y0 = float("inf")
+    any_bbox_x1 = float("-inf")
+    any_bbox_y1 = float("-inf")
     model_x0 = float("inf")
     model_y0 = float("inf")
     model_x1 = float("-inf")
@@ -1088,58 +1440,62 @@ def simulate(
     travel_moves = 0
     max_flow = 0.0
     max_speed = 0.0
-    layer_spans = _build_spans(moves)
+    layer_moves = _group_by_layer(
+        [
+            (index, mv)
+            for index, mv in enumerate(moves)
+            if first_model_index <= index <= last_model_index
+        ]
+    )
     resolved_layers: set[int] = set()
     top_candidates: list[tuple[int, int, float, float, float, float, float, float]] = []
     contact_cells = max(1, round(_CONTACT_RADIUS_MM / res))
     bridge_cells = max(contact_cells, round(_BRIDGE_RADIUS_MM / res))
 
     def resolve_layer(target_layer: int) -> None:
-        """Charge every continuous span of one layer against material below.
+        """Charge one layer's unsupported cells against material below.
 
         Called when the layer starts, so the height map holds only earlier
-        layers.  A span is judged once, on merged geometry, and never per
-        chord, so segmentation cannot change the verdict.
+        layers.  Coverage is per height-map cell and connectivity is cell
+        adjacency, so no subdivision of the same deposited path - colinear
+        chords, offset chunks, 1 um non-extruding steps - can change the
+        cells, the run length or the verdict.
         """
 
         if target_layer in resolved_layers:
             return
         resolved_layers.add(target_layer)
-        min_step = max(_FLOAT_SAMPLE_MM, res)
-        for span in layer_spans.get(target_layer, ()):
-            for run in _span_support_runs(
-                span,
-                lambda px, py, pz: hm.is_supported(px, py, contact_cells, pz),
-                lambda px, py, pz: hm.is_supported(px, py, bridge_cells, pz),
-                lambda px, py, pz: hm.support_below(px, py, bridge_cells, pz),
-                min_step,
-            ):
-                # One threshold for every span.  The old 16 mm allowance was
-                # keyed on a ;TYPE: label (infill/top/solid/bridge), so a
-                # renamed comment could hide a 15 mm arch; geometry now decides
-                # for itself and an anchored air bridge is still an overhang.
-                if run["length_mm"] < _FLOAT_MIN_RUN_MM:
-                    continue
-                px, py, pz = run["point"]
-                add(
-                    "FLOATING_EXTRUSION",
-                    "FAIL",
-                    span.layer,
-                    px,
-                    py,
-                    pz,
-                    "Material is extruded in mid-air with no support below.",
-                    "Enable supports, add a support blocker, or orient the "
-                    "model so this span is shorter than 4 mm.",
-                    {
-                        "run_mm": round(run["length_mm"], 2),
-                        "gap_mm": round(run["gap_mm"], 2),
-                        "span_start_mm": round(run["start_mm"], 2),
-                        "anchored": run["anchored"],
-                    },
-                    span.first_index,
-                )
+        for run in _layer_float_runs(
+            layer_moves.get(target_layer, ()),
+            hm,
+            res,
+            contact_cells,
+            bridge_cells,
+            budget=geometry_budget,
+        ):
+            if run["length_mm"] < _FLOAT_MIN_RUN_MM:
+                continue
+            if run["bridged"]:
+                continue
+            add(
+                "FLOATING_EXTRUSION",
+                "FAIL",
+                target_layer,
+                run["x"],
+                run["y"],
+                run["z"],
+                "Material is extruded in mid-air with no support below.",
+                "Enable supports, add a support blocker, or orient the "
+                "model so this span is shorter than 4 mm.",
+                {
+                    "run_mm": round(run["length_mm"], 2),
+                    "gap_mm": round(run["gap"], 2),
+                    "span_start_mm": round(run["s_start"], 2),
+                },
+                run["index"],
+            )
 
+    geometry_budget = {"used": 0, "limit": _MAX_JOB_GEOMETRY_SAMPLES, "exceeded": False}
     feature_lower: dict[str, str] = {}
     layer_started: set[int] = set()
     layer_bbox: dict[int, list[float]] = {}
@@ -1160,7 +1516,7 @@ def simulate(
         layer = mv.layer
         extrude = mv.extrude_mm
         is_extrude = extrude > 0.0
-        is_model = mv.feature_type != "Start" and mv.feature_type != "End"
+        is_model = first_model_index <= index <= last_model_index
 
         if layer != current_layer:
             if current_layer >= 0:
@@ -1197,9 +1553,6 @@ def simulate(
             flag(index, "SWAP", "TOOL_SWAP")
             prev_tool = mv.tool
 
-        if not is_model:
-            continue
-
         if extreme_coord:
             add(
                 "OUT_OF_BOUNDS",
@@ -1215,6 +1568,43 @@ def simulate(
             )
             continue
 
+        if not is_model:
+            if not within_travel_envelope(float(x1), float(y1), float(z1)):
+                add(
+                    "OUT_OF_BOUNDS",
+                    "FAIL",
+                    layer,
+                    x1,
+                    y1,
+                    z1,
+                    "Move outside the safe machine travel envelope.",
+                    "Remove out-of-envelope coordinates from start/end G-code.",
+                    {"x": round(x1, 2), "y": round(y1, 2), "z": round(z1, 2)},
+                    index,
+                )
+                continue
+            _touches_bed = (
+                _clip_to_rect(float(x0), float(y0), float(x1), float(y1), bx0, by0, bx1, by1)
+                is not None
+            )
+            _sweeps_printed = (
+                global_max_z > 0.5
+                and z1 < global_max_z - 0.5
+                and (abs(dx) > 1e-9 or abs(dy) > 1e-9)
+                and _touches_bed
+            )
+            if not ((is_extrude and _touches_bed) or _sweeps_printed):
+                if outside_bed(float(x1), float(y1), float(z1), is_extrude):
+                    record_housekeeping(
+                        "OUT_OF_BOUNDS",
+                        float(x1),
+                        float(y1),
+                        float(z1),
+                        layer,
+                        "start_end_block",
+                    )
+                continue
+
         if is_extrude:
             extrude_moves += 1
             total_filament += extrude
@@ -1227,14 +1617,23 @@ def simulate(
             travel_moves += 1
 
         if is_extrude:
-            if x1 < bbox_x0:
-                bbox_x0 = x1
-            if x1 > bbox_x1:
-                bbox_x1 = x1
-            if y1 < bbox_y0:
-                bbox_y0 = y1
-            if y1 > bbox_y1:
-                bbox_y1 = y1
+            if x1 < any_bbox_x0:
+                any_bbox_x0 = x1
+            if x1 > any_bbox_x1:
+                any_bbox_x1 = x1
+            if y1 < any_bbox_y0:
+                any_bbox_y0 = y1
+            if y1 > any_bbox_y1:
+                any_bbox_y1 = y1
+            if is_model:
+                if x1 < bbox_x0:
+                    bbox_x0 = x1
+                if x1 > bbox_x1:
+                    bbox_x1 = x1
+                if y1 < bbox_y0:
+                    bbox_y0 = y1
+                if y1 > bbox_y1:
+                    bbox_y1 = y1
             if (dx * dx + dy * dy) > 1e-6:
                 feat_low = feature_lower.get(mv.feature_type)
                 if feat_low is None:
@@ -1249,7 +1648,7 @@ def simulate(
                         pt_y0 = y1
                     if y1 > pt_y1:
                         pt_y1 = y1
-                elif "brim" not in feat_low:
+                elif is_model and "brim" not in feat_low:
                     if x1 < model_x0:
                         model_x0 = x1
                     if x1 > model_x1:
@@ -1260,18 +1659,19 @@ def simulate(
                         model_y1 = y1
             if z1 > layer_top_z.get(layer, 0.0):
                 layer_top_z[layer] = z1
-            box = layer_bbox.get(layer)
-            if box is None:
-                layer_bbox[layer] = [x1, y1, x1, y1]
-            else:
-                if x1 < box[0]:
-                    box[0] = x1
-                if y1 < box[1]:
-                    box[1] = y1
-                if x1 > box[2]:
-                    box[2] = x1
-                if y1 > box[3]:
-                    box[3] = y1
+            if is_model:
+                box = layer_bbox.get(layer)
+                if box is None:
+                    layer_bbox[layer] = [x1, y1, x1, y1]
+                else:
+                    if x1 < box[0]:
+                        box[0] = x1
+                    if y1 < box[1]:
+                        box[1] = y1
+                    if x1 > box[2]:
+                        box[2] = x1
+                    if y1 > box[3]:
+                        box[3] = y1
 
         # -- 7. bed bounds -------------------------------------------------
         out_of_usable_extrude = is_extrude and (
@@ -1289,31 +1689,64 @@ def simulate(
             or z1 < -0.5
             or z1 > prof.usable_z_mm + 0.05
         )
+        housekeeping_move = False
         if out_of_usable_extrude or out_of_machine_move:
-            add(
-                "OUT_OF_BOUNDS",
-                "FAIL",
-                layer,
-                x1,
-                y1,
-                z1,
-                "Move outside the usable bed area.",
-                "Rescale or recentre the model before slicing; the toolhead "
-                "cannot reach this point.",
-                {
-                    "x": round(x1, 2),
-                    "y": round(y1, 2),
-                    "z": round(z1, 2),
-                    "bounds": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
-                },
-                index,
-            )
+            if not within_travel_envelope(float(x1), float(y1), float(z1)):
+                _reason = None
+            elif not is_extrude:
+                # Nothing is deposited inside the machine envelope, so this
+                # cannot be model geometry outside the bed: it is a park.
+                _reason = "non_extruding_park"
+            else:
+                _segment_in_bed = (
+                    _clip_to_rect(
+                        float(x0), float(y0), float(x1), float(y1),
+                        bx0, by0, bx1, by1,
+                    )
+                    is not None
+                )
+                _reason = housekeeping_reason(
+                    float(x1), float(y1), mv.feature_type, _segment_in_bed
+                )
+            if _reason is not None:
+                housekeeping_move = True
+                record_housekeeping(
+                    "OUT_OF_BOUNDS", float(x1), float(y1), float(z1), layer, _reason
+                )
+            else:
+                add(
+                        "OUT_OF_BOUNDS",
+                    "FAIL",
+                    layer,
+                    x1,
+                    y1,
+                    z1,
+                    "Move outside the usable bed area.",
+                    "Rescale or recentre the model before slicing; the toolhead "
+                    "cannot reach this point.",
+                    {
+                        "x": round(x1, 2),
+                        "y": round(y1, 2),
+                        "z": round(z1, 2),
+                        "bounds": [
+                            round(bx0, 2),
+                            round(by0, 2),
+                            round(bx1, 2),
+                            round(by1, 2),
+                        ],
+                    },
+                    index,
+                )
 
         # -- 1. swept-volume collision ------------------------------------
         # A Z-only move has no plan displacement, so it cannot sweep into
         # anything: the nozzle is already at that XY.  Skipping it stops every
         # explicit Z hop and layer change from reading as an XY collision.
-        if z1 < global_max_z - 0.5 and (abs(dx) > 1e-9 or abs(dy) > 1e-9):
+        if (
+            not housekeeping_move
+            and z1 < global_max_z - 0.5
+            and (abs(dx) > 1e-9 or abs(dy) > 1e-9)
+        ):
             collision_checks += 1
             peak, px, py = hm.rect_max(
                 min(x0, x1) - reach,
@@ -1385,9 +1818,9 @@ def simulate(
                         )
 
         # -- 2. floating / unsupported extrusion --------------------------
-        # Charged per continuous span, not per move: see _build_spans and
-        # resolve_layer().  Nothing is measured here because support must be
-        # read before this layer is rastered.
+        # Charged per height-map cell by resolve_layer(), not per move and not
+        # per height-map cell by resolve_layer(); see _layer_float_runs.  Nothing is measured
+        # here because support must be read before this layer is rastered.
 
         # -- 3. top surface ripple ----------------------------------------
         # Exposure is decided after the whole file is rastered: a cell is a top
@@ -1562,11 +1995,22 @@ def simulate(
 
     # ---- 4. adhesion and warp -------------------------------------------
 
-    # A brim is geometry: the first layer's footprint extends past the next
-    # layer's.  A comment can only speak when geometry cannot (one layer).
+    # A brim is geometry only: the first layer's footprint extends past the
+    # next layer's.  The comment hint is deliberately ignored, because a
+    # ";TYPE:Brim" line would otherwise suppress CORNER_WARP_RISK and change a
+    # verdict.  One layer cannot answer, so it answers "no brim".
     geometric_brim = _brim_from_layer_bbox(layer_bbox)
-    if geometric_brim is not None:
-        has_brim = geometric_brim
+    has_brim = bool(geometric_brim)
+
+    if not (bbox_x1 > bbox_x0 and bbox_y1 > bbox_y0) and (
+        any_bbox_x1 > any_bbox_x0 and any_bbox_y1 > any_bbox_y0
+    ):
+        bbox_x0, bbox_y0, bbox_x1, bbox_y1 = (
+            any_bbox_x0,
+            any_bbox_y0,
+            any_bbox_x1,
+            any_bbox_y1,
+        )
 
     height = parsed.max_z_mm or (layer_top_z.get(max(layer_top_z), 0.0) if layer_top_z else 0.0)
     if bbox_x1 > bbox_x0 and bbox_y1 > bbox_y0:
@@ -1639,52 +2083,50 @@ def simulate(
                     thin_set.add((ix, iy))
 
     if thin_set:
-        unvisited = set(thin_set)
-        long_runs: list[list[tuple[int, int]]] = []
-        best_run: list[tuple[int, int]] = []
-        while unvisited:
-            seed = unvisited.pop()
-            comp: list[tuple[int, int]] = []
-            stack = [seed]
-            while stack:
-                cx, cy = stack.pop()
-                comp.append((cx, cy))
-                for ny_i in (cy - 1, cy, cy + 1):
-                    for nx_i in (cx - 1, cx, cx + 1):
-                        nb = (nx_i, ny_i)
-                        if nb in unvisited:
-                            unvisited.remove(nb)
-                            stack.append(nb)
-            if len(comp) * hm_res >= 10.0:
-                long_runs.append(comp)
-                if len(comp) > len(best_run):
-                    best_run = comp
+        thin_runs = _thin_wall_runs(
+            layer_moves,
+            hm_res,
+            thin_set,
+            max(_FLOAT_SAMPLE_MM, hm_res),
+            bed_x_mm=prof.bed_x_mm,
+            bed_y_mm=prof.bed_y_mm,
+            budget=geometry_budget,
+        )
+        long_runs = [run for run in thin_runs if run["length_mm"] >= 10.0]
         if long_runs:
-            peak_ix, peak_iy = max(
-                best_run, key=lambda cell: hm_data[cell[1] * hm_nx + cell[0]]
-            )
-            max_wall_z = max(
-                hm_data[cell[1] * hm_nx + cell[0]]
-                for comp in long_runs
-                for cell in comp
-            )
+            best = max(long_runs, key=lambda run: run["length_mm"])
             add(
                 "THIN_TALL_WALL_COLLAPSE",
                 "WARN",
                 0,
-                (peak_ix + 0.5) * hm_res,
-                (peak_iy + 0.5) * hm_res,
-                hm_data[peak_iy * hm_nx + peak_ix],
+                best["x"],
+                best["y"],
+                best["z"],
                 "Tall unsupported perimeter fin risks buckling or nozzle knock-over.",
                 "Eliminate sharp height drops around outer perimeters or use a full solid base skirt.",
                 {
                     "thin_cells": len(thin_set),
-                    "longest_run_cells": len(best_run),
+                    "longest_run_cells": best["cells"],
+                    "longest_run_mm": round(best["length_mm"], 2),
                     "runs_ge_10": len(long_runs),
-                    "max_wall_z_mm": round(max_wall_z, 2),
+                    "max_wall_z_mm": round(best["z"], 2),
                 },
                 None,
             )
+
+    if geometry_budget["exceeded"]:
+        add(
+            "GEOMETRY_BUDGET_EXCEEDED",
+            "FAIL",
+            0,
+            None,
+            None,
+            None,
+            "Toolpath geometry exceeded the simulator sampling budget.",
+            "Inspect the job for extreme coordinates or excessive micro-segments.",
+            {"samples_used": geometry_budget["used"], "limit": geometry_budget["limit"]},
+            None,
+        )
 
     # ---- 8d. coarse stair-step top surfaces ------------------------------
 
@@ -2098,6 +2540,11 @@ def simulate(
         "collision_checks": collision_checks,
         "brim_detected": has_brim,
         "check_counts": dict(sorted(counts.items())),
+        "housekeeping": {
+            "count": housekeeping_total,
+            "by_reason": dict(sorted(housekeeping_counts.items())),
+            "excluded": housekeeping_log,
+        },
         "warnings": list(parsed.warnings),
     }
 
@@ -2123,6 +2570,7 @@ def simulate(
         risk_points=risk_points,
         animation_trace=trace,
         active_at_layer=active_labels,
+        observed_layers=sorted({mv.layer for mv in moves if mv.layer >= 0}),
     )
 
 
@@ -2231,18 +2679,24 @@ def emit_vision_label(
     }
 
 
-def vision_labels(result: SimulationResult) -> list[dict]:
-    """Flatten the persistent ranges into one label per active layer.
+def vision_labels(
+    result: SimulationResult, *, max_labels: int = MAX_VISION_LABELS
+) -> list[dict]:
+    """Flatten the persistent ranges into one label per validated active layer.
 
-    This is the structure a training pipeline opts into.  ``result.findings``
-    keeps its original contents and order; nothing here is deduplicated against
-    it.
+    Uses observed layers when available so sparse layer numbering cannot explode
+    into millions of empty layers, and enforces an explicit ``max_labels`` cap.
     """
+
+    if max_labels < 0:
+        raise ValueError("max_labels must be non-negative")
 
     anchors: dict[str, Finding] = {}
     for finding in result.findings:
         if finding.code in CAMERA_VISIBLE_CODES and finding.code not in anchors:
             anchors[finding.code] = finding
+
+    observed = sorted({int(l) for l in getattr(result, "observed_layers", ()) if int(l) >= 0})
 
     labels: list[dict] = []
     for code, ranges in sorted(result.active_at_layer.items()):
@@ -2250,18 +2704,37 @@ def vision_labels(result: SimulationResult) -> list[dict]:
             continue
         anchor = anchors.get(code)
         for start, end in ranges:
-            for layer in range(int(start), int(end) + 1):
+            s_int = int(start)
+            e_int = int(end)
+            if e_int < s_int:
+                continue
+            if observed:
+                lo = bisect.bisect_left(observed, s_int)
+                hi = bisect.bisect_right(observed, e_int)
+                layer_seq = observed[lo:hi]
+            else:
+                span = e_int - s_int + 1
+                if len(labels) + span > max_labels:
+                    raise ValueError(
+                        f"vision label export exceeds maximum label budget ({max_labels})"
+                    )
+                layer_seq = range(s_int, e_int + 1)
+            if len(labels) + len(layer_seq) > max_labels:
+                raise ValueError(
+                    f"vision label export exceeds maximum label budget ({max_labels})"
+                )
+            for layer in layer_seq:
                 labels.append(
                     emit_vision_label(
                         code,
                         layer,
-                        origin_layer=int(start),
+                        origin_layer=s_int,
                         severity=anchor.severity if anchor is not None else "",
                         x_mm=anchor.x_mm if anchor is not None else None,
                         y_mm=anchor.y_mm if anchor is not None else None,
                         z_mm=(
                             anchor.z_mm
-                            if anchor is not None and layer == int(start)
+                            if anchor is not None and layer == s_int
                             else None
                         ),
                     )

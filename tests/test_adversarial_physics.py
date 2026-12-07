@@ -230,14 +230,17 @@ def _hollow_frame_mesh(outer: float = 200.0, wall: float = 8.0, height: float = 
 def _write_binary_stl(path, triangles):
     """Write a binary STL: 80-byte header, uint32 count, 50 bytes per facet."""
 
+    records = []
+    for triangle in triangles:
+        record = struct.pack("<3f", 0.0, 0.0, 0.0)
+        for point in triangle:
+            record += struct.pack("<3f", *(float(c) for c in point))
+        records.append(record + struct.pack("<H", 0))
+
     with open(path, "wb") as handle:
         handle.write(b"printguard adversarial stl".ljust(80, b" ")[:80])
         handle.write(struct.pack("<I", len(triangles)))
-        for triangle in triangles:
-            handle.write(struct.pack("<3f", 0.0, 0.0, 0.0))
-            for point in triangle:
-                handle.write(struct.pack("<3f", *(float(c) for c in point)))
-            handle.write(struct.pack("<H", 0))
+        handle.write(b"".join(records))
     return path
 
 
@@ -413,7 +416,7 @@ def _pillar_job(cx: float = 120.0, cy: float = 120.0, size: float = 8.0, height:
     """A tall thin pillar: 30 mm of printed material on an 8 mm footprint."""
 
     job = Gcode()
-    layers = int(round(height / LAYER_HEIGHT))
+    layers = round(height / LAYER_HEIGHT)
     for index in range(layers):
         z = round(LAYER_HEIGHT * (index + 1), 3)
         job.square(size, cx=cx, cy=cy, z=z, feed=600.0)
@@ -705,7 +708,7 @@ def test_tiny_spire_above_8mm_triggers_short_layer_cool_time():
 # ===========================================================================
 def test_tall_slender_spire_triggers_bed_adhesion_tipover():
     job = Gcode()
-    layers = int(round(76.0 / LAYER_HEIGHT))     # 76 mm tall on a 12 x 12 base
+    layers = round(76.0 / LAYER_HEIGHT)     # 76 mm tall on a 12 x 12 base
     for index in range(layers):
         z = round(LAYER_HEIGHT * (index + 1), 3)
         job.comment("TYPE:Outer wall")
@@ -831,9 +834,17 @@ def _material_slab(mat: str, size: float) -> str:
 
 
 def test_chamber_warp_edges_for_material_and_size():
-    # ABS warps regardless of size.
+    # Round 2: the high-shrink families are conditional on part span too, so a
+    # small ABS part is not made unprintable by an unconditional warning.
     abs_small = simulate(_material_slab("ABS", 12.0), profile=PROFILE)
-    assert _findings(abs_small, "CHAMBER_WARP_RISK"), "ABS always needs a chamber"
+    assert not _findings(abs_small, "CHAMBER_WARP_RISK"), (
+        "a 12 mm ABS part needs no chamber and must stay admissible"
+    )
+
+    abs_big = simulate(_material_slab("ABS", 152.0), profile=PROFILE)
+    assert _findings(abs_big, "CHAMBER_WARP_RISK"), (
+        "a 152 mm ABS part still warns"
+    )
 
     # PETG only warps past the 150 mm edge.
     petg_edge = simulate(_material_slab("PETG", 150.0), profile=PROFILE)

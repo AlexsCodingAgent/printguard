@@ -23,6 +23,7 @@ from . import demo as demo_module
 from .compare import admissibility_gate, batch_simulate, diff_simulations
 from .fixer import fix_gcode
 from .packer import pack_parts
+from .parser import sanitize_terminal_text as _clean
 from .profiles import PROFILES, list_profiles
 from .simulator import simulate
 
@@ -66,7 +67,7 @@ def _error(message: str, as_json: bool) -> int:
     if as_json:
         _emit_json({"ok": False, "error": message})
     else:
-        print(f"printguard: error: {message}", file=sys.stderr)
+        print(f"printguard: error: {_clean(message)}", file=sys.stderr)
     return 2
 
 
@@ -90,11 +91,11 @@ def _print_findings(findings, limit: int = 12) -> None:
             if isinstance(finding, dict)
             else lambda key, default=None: getattr(finding, key, default)
         )
-        severity = str(get("severity", "INFO") or "INFO")
-        code = get("code", "?")
+        severity = _clean(get("severity", "INFO") or "INFO")
+        code = _clean(get("code", "?"))
         layer = get("layer", None)
-        message = get("message", "")
-        where = f" L{layer}" if layer not in (None, "") else ""
+        message = _clean(get("message", ""))
+        where = f" L{_clean(layer)}" if layer not in (None, "") else ""
         print(f"  {severity:<4} {code}{where}: {message}")
     if len(findings) > limit:
         print(f"  ... {len(findings) - limit} more finding(s)")
@@ -122,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument("--profile", default="bambu_p2s", help=_PROFILE_HELP)
     sim.add_argument("--heatmap", default=None, help="write a PNG heat map here")
     sim.add_argument("--html", default=None, help="write the Nozzy HTML tracker here")
+    sim.add_argument("--title", default=None, help="explicit title for the HTML inspector")
     sim.add_argument("--dark", action="store_true", help="dark filament (lower top-skin limit)")
     sim.add_argument("--json", action="store_true", help="print a JSON report")
     sim.add_argument("--fail-on-error", action="store_true", help="exit 3 on FAIL")
@@ -192,14 +194,14 @@ def _cmd_sim(args) -> int:
     if args.heatmap:
         payload["heatmap_path"] = _render_heatmap(result, args.heatmap)
     if args.html:
-        payload["html_path"] = _render_tracker(result, args.html, title=str(args.file))
+        payload["html_path"] = _render_tracker(result, args.html, title=args.title)
 
     if args.json:
         _emit_json(payload)
     else:
         print(
-            f"{result.verdict}  {args.file}  "
-            f"(profile={result.profile_id}, {result.layer_count} layers, "
+            f"{_clean(result.verdict)}  {_clean(args.file)}  "
+            f"(profile={_clean(result.profile_id)}, {result.layer_count} layers, "
             f"{result.move_count} moves, est {result.estimated_time_s:.1f} s)"
         )
         if result.findings:
@@ -207,9 +209,9 @@ def _cmd_sim(args) -> int:
         else:
             print("  no findings")
         if args.heatmap:
-            print(f"  heatmap: {payload['heatmap_path']}")
+            print(f"  heatmap: {_clean(payload['heatmap_path'])}")
         if args.html:
-            print(f"  tracker: {payload['html_path']}")
+            print(f"  tracker: {_clean(payload['html_path'])}")
     return _verdict_exit(result.verdict, args.fail_on_error)
 
 
@@ -221,12 +223,12 @@ def _cmd_fix(args) -> int:
         _emit_json(payload)
     else:
         print(
-            f"fix {report.before_verdict} -> {report.after_verdict}  "
-            f"out: {report.output_path}"
+            f"fix {_clean(report.before_verdict)} -> {_clean(report.after_verdict)}  "
+            f"out: {_clean(report.output_path)}"
         )
         if report.changes:
             for change in report.changes:
-                print(f"  - {change}")
+                print(f"  - {_clean(change)}")
         else:
             print("  no changes were needed")
     if args.fail_on_error and report.after_verdict != "PASS":
@@ -253,20 +255,20 @@ def _cmd_pack(args) -> int:
             )
             for placement in plate["placements"]:
                 print(
-                    f"    {placement['name']} at "
+                    f"    {_clean(placement['name'])} at "
                     f"({placement['x_mm']}, {placement['y_mm']}) "
-                    f"zone {placement['zone']} "
+                    f"zone {_clean(placement['zone'])} "
                     f"footprint {placement['footprint_x_mm']}x"
                     f"{placement['footprint_y_mm']} mm"
                 )
                 for child in placement.get("nested", []):
                     print(
-                        f"      nested {child['name']} at "
+                        f"      nested {_clean(child['name'])} at "
                         f"({child['x_mm']}, {child['y_mm']}) "
                         f"clearance {child['clearance_after_gap_mm']} mm"
                     )
         for note in plan.notes:
-            print(f"  note: {note}")
+            print(f"  note: {_clean(note)}")
     return 0 if plan.ok else 1
 
 
@@ -291,11 +293,11 @@ def _cmd_diff(args) -> int:
             f"cost ${payload['delta_cost_usd']:+.4f}"
         )
         for finding in payload["new_findings"]:
-            print(f"  NEW        {finding.get('code')}: {finding.get('message')}")
+            print(f"  NEW        {_clean(finding.get('code'))}: {_clean(finding.get('message'))}")
         for finding in payload["resolved_findings"]:
-            print(f"  RESOLVED   {finding.get('code')}: {finding.get('message')}")
+            print(f"  RESOLVED   {_clean(finding.get('code'))}: {_clean(finding.get('message'))}")
         if args.delta_png:
-            print(f"  delta map: {payload['delta_png_path']}")
+            print(f"  delta map: {_clean(payload['delta_png_path'])}")
     return 0
 
 
@@ -316,7 +318,7 @@ def _cmd_batch(args) -> int:
         )
         for entry in payload["files"]:
             detail = entry.get("error") or f"{entry['finding_count']} finding(s)"
-            print(f"  {entry['verdict']:<5} {entry['path']}  {detail}")
+            print(f"  {_clean(entry['verdict']):<5} {_clean(entry['path'])}  {_clean(detail)}")
         totals = payload["totals"]
         print(
             f"  total {totals['time_s']:.1f} s, "
@@ -338,12 +340,12 @@ def _cmd_gate(args) -> int:
         _emit_json(receipt)
     else:
         print(
-            f"{receipt['decision']}  exit={receipt['exit_code']}  "
-            f"max_risk={receipt['max_risk']}  {receipt['summary']}"
+            f"{_clean(receipt['decision'])}  exit={receipt['exit_code']}  "
+            f"max_risk={_clean(receipt['max_risk'])}  {_clean(receipt['summary'])}"
         )
         if receipt["findings"]:
             _print_findings(receipt["findings"])
-        print(f"  sha256={receipt['input_sha256'] or '(unreadable)'}")
+        print(f"  sha256={_clean(receipt['input_sha256']) or '(unreadable)'}")
     return int(receipt["exit_code"])
 
 
@@ -352,12 +354,12 @@ def _cmd_demo(args) -> int:
     if args.json:
         _emit_json(report)
     else:
-        print(f"demo gallery: {report['output_dir']}  profile={report['profile']}")
+        print(f"demo gallery: {_clean(report['output_dir'])}  profile={_clean(report['profile'])}")
         for entry in report["scenarios"]:
-            codes = ", ".join(entry["findings"]) or "no findings"
-            print(f"  {entry['verdict']:<5} {entry['scenario']:<22} {codes}")
-            print(f"        heatmap: {entry['heatmap']}")
-            print(f"        tracker: {entry['tracker']}")
+            codes = ", ".join(_clean(c) for c in entry["findings"]) or "no findings"
+            print(f"  {_clean(entry['verdict']):<5} {_clean(entry['scenario']):<22} {codes}")
+            print(f"        heatmap: {_clean(entry['heatmap'])}")
+            print(f"        tracker: {_clean(entry['tracker'])}")
     return 0 if report["ok"] else 1
 
 

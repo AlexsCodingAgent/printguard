@@ -11,7 +11,9 @@ Only the Python standard library is used.
 from __future__ import annotations
 
 import math
+import os
 import re
+import stat
 import struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -22,6 +24,10 @@ _HOLLOW_MIN_MM = 60.0
 _BED_SLICE_MM = 3.0
 _FLAT_MAX_MM = 6.0
 _FLAT_MIN_X_MM = 40.0
+
+MAX_STL_BYTES = 128 * 1024 * 1024
+MAX_STL_TRIANGLES = 2_000_000
+_STL_BINARY_BATCH_TRIANGLES = 4096
 
 _VERTEX_RE = re.compile(
     rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", re.IGNORECASE
@@ -62,53 +68,146 @@ class PackPlan:
 # ---------------------------------------------------------------------------
 
 
-def _ascii_reader(data: bytes):
+def _parse_vertex(raw_x: bytes, raw_y: bytes, raw_z: bytes) -> tuple[float, float, float]:
+    vx, vy, vz = float(raw_x), float(raw_y), float(raw_z)
+    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+        raise ValueError("STL contains non-finite vertex coordinate")
+    return (vx, vy, vz)
+
+
+def _ascii_reader(data: bytes, *, max_triangles: int = MAX_STL_TRIANGLES):
     def iterate():
-        values = []
+        tri: list[tuple[float, float, float]] = []
+        emitted = 0
         for match in _VERTEX_RE.finditer(data):
-            values.append(
-                (
-                    float(match.group(1)),
-                    float(match.group(2)),
-                    float(match.group(3)),
-                )
-            )
-        for index in range(0, len(values) - 2, 3):
-            yield values[index], values[index + 1], values[index + 2]
+            tri.append(_parse_vertex(match.group(1), match.group(2), match.group(3)))
+            if len(tri) == 3:
+                emitted += 1
+                if emitted > max_triangles:
+                    raise ValueError(
+                        f"STL triangle count exceeds limit ({max_triangles})"
+                    )
+                yield tri[0], tri[1], tri[2]
+                tri.clear()
 
     return iterate
 
 
-def _binary_reader(data: bytes, count: int):
+def _binary_reader(data: bytes, count: int, *, max_triangles: int = MAX_STL_TRIANGLES):
+    if count > max_triangles:
+        raise ValueError(f"STL triangle count exceeds limit ({count} > {max_triangles})")
+
     def iterate():
         view = memoryview(data)[84 : 84 + 50 * count]
         for record in _BINARY_RECORD.iter_unpack(view):
+            coords = record[3:12]
+            if not all(math.isfinite(v) for v in coords):
+                raise ValueError("STL contains non-finite vertex coordinate")
             yield (
-                (record[3], record[4], record[5]),
-                (record[6], record[7], record[8]),
-                (record[9], record[10], record[11]),
+                (coords[0], coords[1], coords[2]),
+                (coords[3], coords[4], coords[5]),
+                (coords[6], coords[7], coords[8]),
             )
 
     return iterate
 
 
-def _stl_reader(data: bytes):
+def _stl_reader(data: bytes, *, max_triangles: int = MAX_STL_TRIANGLES):
     if len(data) >= 84:
         count = struct.unpack_from("<I", data, 80)[0]
         if count > 0 and 84 + 50 * count == len(data):
-            return _binary_reader(data, count)
+            return _binary_reader(data, count, max_triangles=max_triangles)
 
     head = data[:4096].lstrip().lower()
     if head.startswith(b"solid") and b"facet" in data[:4096].lower():
-        return _ascii_reader(data)
+        return _ascii_reader(data, max_triangles=max_triangles)
 
     if len(data) >= 84:
         count = struct.unpack_from("<I", data, 80)[0]
         if count > 0 and 84 + 50 * count <= len(data):
-            return _binary_reader(data, count)
+            return _binary_reader(data, count, max_triangles=max_triangles)
 
     if data.find(b"vertex") >= 0:
-        return _ascii_reader(data)
+        return _ascii_reader(data, max_triangles=max_triangles)
+
+    raise ValueError("not a binary or ASCII STL file")
+
+
+def _stream_binary_stl(stream, count: int, *, max_triangles: int):
+    if count > max_triangles:
+        raise ValueError(f"STL triangle count exceeds limit ({count} > {max_triangles})")
+
+    def iterate():
+        stream.seek(84)
+        remaining = count
+        batch_bytes = _STL_BINARY_BATCH_TRIANGLES * 50
+        while remaining > 0:
+            to_read = min(remaining * 50, batch_bytes)
+            chunk = stream.read(to_read)
+            if len(chunk) < to_read:
+                raise ValueError("truncated binary STL file")
+            for record in _BINARY_RECORD.iter_unpack(chunk):
+                coords = record[3:12]
+                if not all(math.isfinite(v) for v in coords):
+                    raise ValueError("STL contains non-finite vertex coordinate")
+                yield (
+                    (coords[0], coords[1], coords[2]),
+                    (coords[3], coords[4], coords[5]),
+                    (coords[6], coords[7], coords[8]),
+                )
+            remaining -= to_read // 50
+
+    return iterate
+
+
+def _stream_ascii_stl(stream, *, max_bytes: int, max_triangles: int):
+    def iterate():
+        stream.seek(0)
+        tri: list[tuple[float, float, float]] = []
+        emitted = 0
+        total_read = 0
+        while True:
+            line = stream.readline(65536)
+            if not line:
+                break
+            total_read += len(line)
+            if total_read > max_bytes:
+                raise ValueError(f"STL file exceeds byte limit ({total_read} > {max_bytes})")
+            for match in _VERTEX_RE.finditer(line):
+                tri.append(_parse_vertex(match.group(1), match.group(2), match.group(3)))
+                if len(tri) == 3:
+                    emitted += 1
+                    if emitted > max_triangles:
+                        raise ValueError(
+                            f"STL triangle count exceeds limit ({max_triangles})"
+                        )
+                    yield tri[0], tri[1], tri[2]
+                    tri.clear()
+
+    return iterate
+
+
+def _stl_stream_reader(stream, file_size: int, *, max_bytes: int, max_triangles: int):
+    stream.seek(0)
+    head_raw = stream.read(4096)
+    if file_size >= 84 and len(head_raw) >= 84:
+        count = struct.unpack_from("<I", head_raw, 80)[0]
+        if count > 0 and 84 + 50 * count == file_size:
+            return _stream_binary_stl(stream, count, max_triangles=max_triangles)
+
+    head = head_raw.lstrip().lower()
+    if head.startswith(b"solid") and b"facet" in head_raw.lower():
+        return _stream_ascii_stl(stream, max_bytes=max_bytes, max_triangles=max_triangles)
+
+    if file_size >= 84 and len(head_raw) >= 84:
+        count = struct.unpack_from("<I", head_raw, 80)[0]
+        if count > 0 and 84 + 50 * count <= file_size:
+            return _stream_binary_stl(stream, count, max_triangles=max_triangles)
+
+    stream.seek(0)
+    probe = stream.read(min(file_size, 65536))
+    if b"vertex" in probe.lower():
+        return _stream_ascii_stl(stream, max_bytes=max_bytes, max_triangles=max_triangles)
 
     raise ValueError("not a binary or ASCII STL file")
 
@@ -206,20 +305,32 @@ def _measure_cavity(
     )
 
 
-def inspect_stl(path: str | Path) -> StlPart:
-    """Measure one STL and report spans, cavity size, and part class."""
+def inspect_stl(
+    path: str | Path,
+    *,
+    max_bytes: int = MAX_STL_BYTES,
+    max_triangles: int = MAX_STL_TRIANGLES,
+) -> StlPart:
+    """Measure one STL with bounded streaming reads and report spans and cavity size."""
     source = Path(path)
-    data = source.read_bytes()
-    reader = _stl_reader(data)
-
-    (min_x, min_y, min_z, max_x, max_y, max_z), _count = _collect_bounds(reader)
-    span_x = _round(max_x - min_x)
-    span_y = _round(max_y - min_y)
-    span_z = _round(max_z - min_z)
-
-    bed_cavity, all_cavity = _measure_cavity(
-        reader, min_x, min_y, min_z, max_x, max_y
-    )
+    with open(source, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("STL input must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"STL file exceeds byte limit ({st.st_size} > {max_bytes})"
+            )
+        reader = _stl_stream_reader(
+            stream, st.st_size, max_bytes=max_bytes, max_triangles=max_triangles
+        )
+        (min_x, min_y, min_z, max_x, max_y, max_z), _count = _collect_bounds(reader)
+        span_x = _round(max_x - min_x)
+        span_y = _round(max_y - min_y)
+        span_z = _round(max_z - min_z)
+        bed_cavity, all_cavity = _measure_cavity(
+            reader, min_x, min_y, min_z, max_x, max_y
+        )
 
     # The centered square cavity must be clear at bed level and at every Z.
     is_hollow = bed_cavity >= _HOLLOW_MIN_MM and all_cavity >= _HOLLOW_MIN_MM

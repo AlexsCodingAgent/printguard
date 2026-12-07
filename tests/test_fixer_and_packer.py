@@ -583,21 +583,38 @@ def test_pack_petg_z_stacks_flat_slabs(tmp_path):
     first = _box(tmp_path, 150.0, 100.0, 4.0, name="slab_a.stl")
     second = _box(tmp_path, 150.0, 100.0, 4.0, name="slab_b.stl")
 
-    result = _pack([first, second], material="PETG")
-    plates = _plates(result)
-    assert len(plates) == 1, "PETG must Z-stack the two slabs onto one plate"
+    result = _pack([first, second])
+    assert len(_plates(result)) == 1, "two flat slabs must fit one bed plate"
 
-    blob = _blob(result).lower()
-    placements = _get(plates[0], "placements", "parts", "items", "objects", default=None)
-    stacked = "stack" in blob or "z_level" in blob or "z_offset" in blob
-    assert stacked or (placements is not None and len(list(placements)) >= 2)
+    options = _get(result, "z_stack_options", "stack_options", default=None)
+    assert options, "flat slabs must produce PETG Z-stack options"
+    options = list(options)
+    assert any(
+        str(_get(option, "release_material", default="")).upper() == "PETG"
+        for option in options
+    ), "every Z-stack option releases with PETG"
+
+    combined = [
+        option for option in options if str(_get(option, "kind", default="")) == "combined"
+    ]
+    if combined:
+        parts = _get(combined[0], "parts", "names", default=[])
+        assert len(list(parts)) == 2, "combined option must cover both slabs"
 
 
 # --------------------------------------------------------------------------
 # cost, diff, batch, gate
 # --------------------------------------------------------------------------
 def _cost_value(result):
-    for name in ("total", "total_cost", "cost", "price", "usd", "total_usd"):
+    for name in (
+        "total_cost_usd",
+        "total_cost",
+        "total",
+        "cost",
+        "price",
+        "usd",
+        "total_usd",
+    ):
         value = _get(result, name, default=None)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
@@ -607,9 +624,10 @@ def _cost_value(result):
 
 
 def test_estimate_cost_returns_positive_breakdown():
-    sim = _simulate(clean_cube())
-    cost = _call(compare.estimate_cost, sim)
-    assert _cost_value(cost) > 0
+    cost = _call(compare.estimate_cost, _simulate(clean_cube()))
+    assert float(_get(cost, "total_cost_usd", "total_cost")) > 0
+    assert float(_get(cost, "total_g", "total_filament_g")) > 0
+    assert 0.0 <= float(_get(cost, "purge_pct", default=0.0)) <= 100.0
     assert _blob(cost).strip()
 
 

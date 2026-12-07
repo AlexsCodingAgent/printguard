@@ -309,6 +309,24 @@ def _scenario_floating_arch() -> str:
             inset = 0.45 * loop
             job.square(ax0 + inset, ay0 + inset, ax1 - inset, ay1 - inset, 3600.0)
             job.square(bx0 + inset, ay0 + inset, bx1 - inset, ay1 - inset, 3600.0)
+        job.raster(
+            ax0 + 0.5,
+            ay0 + 0.5,
+            ax1 - 0.5,
+            ay1 - 0.5,
+            feed=3600.0,
+            feature="Internal infill",
+            spacing=1.0,
+        )
+        job.raster(
+            bx0 + 0.5,
+            ay0 + 0.5,
+            bx1 - 0.5,
+            ay1 - 0.5,
+            feed=3600.0,
+            feature="Internal infill",
+            spacing=1.0,
+        )
     for arch in range(2):
         z = round(15.0 + _LAYER_HEIGHT_MM * arch, 3)
         job.layer_start(z, "Overhang wall")
@@ -316,7 +334,7 @@ def _scenario_floating_arch() -> str:
         while y <= ay1 - 0.5:
             job.travel(ax1, y, feed=1200.0)
             job.extrude_to(bx0, y, 1200.0)
-            y += 1.5
+            y += 1.0
     job.line("M104 S0")
     job.line("G1 X10.000 Y10.000 F6000")
     job.line("M84")
@@ -324,62 +342,72 @@ def _scenario_floating_arch() -> str:
 
 
 def _scenario_gantry_crash() -> str:
-    """A 32 mm tower plus low-Z cross-bed moves into both toolhead and gantry."""
+    """A hollow frame and a tall spire that the gantry hits on many layers.
+
+    The frame is four walls with an empty interior, so it is tall but mostly
+    air.  A separate eight-millimetre spire climbs to 40 mm beside it.  Once
+    the spire is tall, every layer of a small second job drops the head to
+    Z=1 mm and drives it across the bed, dragging the X gantry through the
+    spire.  One final traverse at Z=22 mm puts the duct shroud into the same
+    wall instead.  Each crash lands on its own layer, so the tracker shows a
+    repeated, escalating failure rather than a single hit.
+    """
 
     job = _Job(absolute_e=True)
-    layers = 160
-    job.header("gantry_crash", layers)
-    tall = (180.0, 180.0, 220.0, 220.0)
-    short = (100.0, 110.0, 130.0, 140.0)
-    short_layers = 60
-    for index in range(layers):
+    frame_layers = 100           # 20 mm of hollow frame
+    spire_layers = 200           # 40 mm spire: above the 25 mm gantry band
+    crash_layers = 15
+    job.header("gantry_crash", spire_layers + crash_layers + 1)
+
+    frame = (64.0, 64.0, 160.0, 160.0)
+    spire = (172.0, 172.0, 180.0, 180.0)
+
+    for index in range(spire_layers):
         z = round(_LAYER_HEIGHT_MM * (index + 1), 3)
         job.layer_start(z, "Outer wall")
-        for loop in range(3):
-            inset = 0.45 * loop
-            job.square(
-                tall[0] + inset,
-                tall[1] + inset,
-                tall[2] - inset,
-                tall[3] - inset,
-                3600.0,
-            )
-        job.raster(
-            tall[0] + 1.0,
-            tall[1] + 1.0,
-            tall[2] - 1.0,
-            tall[3] - 1.0,
-            feed=3600.0,
-            feature="Internal infill",
-            spacing=8.0,
-        )
-        if index < short_layers:
+        if index < frame_layers:
             for loop in range(3):
-                inset = 0.45 * loop
+                inset = _LINE_WIDTH_MM * loop
                 job.square(
-                    short[0] + inset,
-                    short[1] + inset,
-                    short[2] - inset,
-                    short[3] - inset,
+                    frame[0] + inset,
+                    frame[1] + inset,
+                    frame[2] - inset,
+                    frame[3] - inset,
                     3600.0,
                 )
-            job.raster(
-                short[0] + 1.0,
-                short[1] + 1.0,
-                short[2] - 1.0,
-                short[3] - 1.0,
-                feed=3600.0,
-                feature="Internal infill",
-                spacing=8.0,
-            )
-    # The crash: drop to Z=1 mm and drive across the bed into both parts.
-    job.feature("Travel")
-    job.travel(z=1.0, feed=600.0)
-    job.travel(x=85.0, y=125.0, feed=9000.0)
-    job.travel(x=115.0, y=125.0, feed=9000.0)
-    job.travel(x=200.0, y=200.0, feed=9000.0)
-    job.travel(x=40.0, y=40.0, feed=9000.0)
+        job.square(spire[0], spire[1], spire[2], spire[3], 3600.0)
+
+    # Second job: one crash traverse per layer, each on its own layer index.
+    block = (200.0, 20.0, 230.0, 50.0)
+    for index in range(crash_layers):
+        z = round(_LAYER_HEIGHT_MM * (index + 1), 3)
+        job.layer_start(z, "Outer wall")
+        job.square(block[0], block[1], block[2], block[3], 3600.0)
+        job.raster(
+            block[0] + 0.5,
+            block[1] + 0.5,
+            block[2] - 0.5,
+            block[3] - 0.5,
+            feed=3600.0,
+            feature="Internal infill",
+            spacing=1.0,
+        )
+        job.feature("Travel")
+        # Park in clear air, drop, then drive the gantry through the spire.
+        job.travel(x=245.0, y=12.0, feed=9000.0)
+        job.travel(z=1.0, feed=600.0)
+        job.travel(x=40.0, y=176.0, feed=9000.0)
+        job.travel(x=230.0, y=176.0, feed=9000.0)
+        job.travel(x=245.0, y=12.0, feed=9000.0)
+
+    # Final pass at Z=22 mm: the duct shroud takes this one, not the gantry.
+    job.layer_start(round(_LAYER_HEIGHT_MM * (crash_layers + 1), 3), "Travel")
+    job.travel(x=245.0, y=12.0, feed=9000.0)
+    job.travel(z=22.0, feed=600.0)
+    job.travel(x=40.0, y=176.0, feed=9000.0)
+    job.travel(x=230.0, y=176.0, feed=9000.0)
     job.line("M104 S0")
+    job.line("G1 X10.000 Y10.000 F6000")
     job.line("M84")
     return job.text()
 
@@ -485,6 +513,15 @@ def _scenario_tall_tipover_spire() -> str:
         z = round(_LAYER_HEIGHT_MM * (index + 1), 3)
         job.layer_start(z, "Outer wall")
         job.square(x0, y0, x1, y1, 9000.0)
+        job.raster(
+            x0 + 0.5,
+            y0 + 0.5,
+            x1 - 0.5,
+            y1 - 0.5,
+            feed=9000.0,
+            feature="Internal infill",
+            spacing=1.0,
+        )
     job.line("M104 S0")
     job.line("G1 X10.000 Y10.000 F6000")
     job.line("M84")
@@ -993,6 +1030,8 @@ def run_demo_gallery(output_dir: str | Path, *, profile: str = "bambu_p2s") -> d
         gcode = build_demo_gcode(name)
         dark = name == "fast_dark_top_skin"
         result = simulate(gcode, profile=profile_obj, dark_filament=dark)
+        # Name the job in the artefacts; the raw text parses as "<text>".
+        result.source_name = f"{name}.gcode"
 
         heatmap = out / f"{name}_heatmap.png"
         tracker = out / f"{name}_tracker.html"

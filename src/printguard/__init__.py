@@ -8,8 +8,6 @@ speed-ups (numpy) are detected at runtime and never required.
 
 from __future__ import annotations
 
-import importlib
-
 __version__ = "0.1.0"
 
 # -- profiles ---------------------------------------------------------------
@@ -31,10 +29,17 @@ from .parser import (
 
 # -- simulator --------------------------------------------------------------
 from .simulator import (
+    CAMERA_VISIBLE_CODES,
     CHECK_CODES,
     Finding,
     SimulationResult,
+    VisionLabelRefused,
+    VISION_REFUSED_CODES,
+    active_at_layer_ranges,
+    emit_vision_label,
     simulate,
+    vision_label_manifest,
+    vision_labels,
 )
 
 # -- fixer ------------------------------------------------------------------
@@ -55,6 +60,7 @@ from .packer import (
 from .compare import (
     admissibility_gate,
     batch_simulate,
+    canonical_digest,
     diff_simulations,
     estimate_cost,
 )
@@ -65,8 +71,12 @@ from .visualize import (
     render_delta_png,
     render_heatmap_png,
     render_html_inspector,
-    run_demo_gallery,
 )
+
+# -- demos ------------------------------------------------------------------
+# ``run_demo_gallery`` lives with the scenario builders so the gallery and the
+# ``DEMO_SCENARIOS`` tuple can never drift apart.
+from .demo import DEMO_SCENARIOS, build_demo_gcode, run_demo_gallery
 
 __all__ = [
     "__version__",
@@ -84,6 +94,13 @@ __all__ = [
     # simulator
     "Finding",
     "SimulationResult",
+    "CAMERA_VISIBLE_CODES",
+    "VISION_REFUSED_CODES",
+    "VisionLabelRefused",
+    "active_at_layer_ranges",
+    "emit_vision_label",
+    "vision_label_manifest",
+    "vision_labels",
     "simulate",
     "CHECK_CODES",
     # fixer
@@ -99,28 +116,15 @@ __all__ = [
     "diff_simulations",
     "batch_simulate",
     "admissibility_gate",
+    "canonical_digest",
     # visualize
     "render_heatmap_png",
     "render_delta_png",
     "render_html_inspector",
     "render_3d_html_inspector",
+    # demos
+    "DEMO_SCENARIOS",
+    "build_demo_gcode",
     "run_demo_gallery",
 ]
 
-
-def __getattr__(name: str):
-    """Lazily resolve the optional ``printguard.demo`` module.
-
-    ``import printguard`` never depends on ``demo`` existing: the submodule is
-    imported on first access, so a notebook build without it still loads and a
-    build that ships it exposes it with no extra wiring.
-    """
-
-    if name == "demo":
-        try:
-            return importlib.import_module(".demo", __name__)
-        except ImportError as exc:  # pragma: no cover - only before demo lands
-            raise AttributeError(
-                "printguard.demo is not available in this build"
-            ) from exc
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

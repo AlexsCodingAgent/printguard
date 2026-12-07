@@ -23,7 +23,7 @@ import struct
 import zlib
 from pathlib import Path
 
-from .simulator import SimulationResult, simulate
+from .simulator import SimulationResult
 from .viewer3d import build_viewer_payload, render_3d_html_inspector
 
 __all__ = [
@@ -715,14 +715,55 @@ def _paint_legend(canvas, width, height, entries):
         _text(canvas, sx + swatch + 10, sy + 7, str(label), _TEXT_MID, 2)
 
 
-def _heat_legend_entries(peak):
-    return (
-        (_ramp(0.05), "LOW", "swatch"),
-        (_ramp(0.35), "MID", "swatch"),
-        (_ramp(0.68), "HIGH", "swatch"),
-        (_ramp(0.97), "PEAK", "swatch"),
-        (_RED, "RISK", "x"),
-    )
+def _legend_key(canvas, x, y, kind, color):
+    """Draw one marker key at ``(x, y)``: a red X, a magenta ring, or a dot."""
+
+    cx = x + 9.0
+    cy = y + 7.0
+    if kind == "x":
+        canvas.ring(cx, cy, 8.0, color, 240, 2.2)
+        canvas.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, color, 245, 2.2)
+        canvas.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, color, 245, 2.2)
+    elif kind == "ring":
+        canvas.ring(cx, cy, 7.5, color, 240, 2.2)
+        canvas.circle(cx, cy, 1.8, color, 235)
+    else:
+        canvas.circle(cx, cy, 6.5, color, 55)
+        canvas.ring(cx, cy, 6.5, color, 235, 2.0)
+
+
+def _paint_heat_legend(canvas, width, height, peak):
+    """Bottom strip: a continuous height ramp plus one key per marker kind."""
+
+    top = height - 62
+    canvas.fill_rect(0, top, width, height, _PANEL_BG)
+    canvas.fill_rect(0, top, width, top + 1, (30, 41, 59))
+
+    # Row one: the height ramp, 0 mm to the tallest printed column.
+    _text(canvas, 24, top + 11, "HEIGHT", _TEXT_DIM, 2)
+    bar_x = 24 + _text_width("HEIGHT", 2) + 12
+    bar_w = max(80, width - bar_x - 140)
+    bar_y = top + 11
+    for offset in range(bar_w):
+        color = _ramp(offset / float(max(1, bar_w - 1)))
+        canvas.fill_rect(bar_x + offset, bar_y, bar_x + offset + 1, bar_y + 14, color, 255)
+    canvas.fill_rect(bar_x, bar_y, bar_x + bar_w, bar_y + 1, (255, 255, 255), 26)
+    caption = ("MAX %.0f MM" % peak) if peak > 0 else "MAX 0 MM"
+    _text(canvas, bar_x + bar_w + 8, bar_y + 4, caption, _TEXT_DIM, 1)
+
+    # Row two: what each marker colour means.
+    key_y = top + 38
+    step = max(190.0, (width - 48.0) / 3.0)
+    for index, (kind, label, color) in enumerate(
+        (
+            ("x", "COLLISION", _RED),
+            ("ring", "FLOATING", _MAGENTA),
+            ("dot", "WARN", _AMBER),
+        )
+    ):
+        x = 24.0 + index * step
+        _legend_key(canvas, x, key_y, kind, color)
+        _text(canvas, x + 26, key_y - 1, label, _TEXT_MID, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -768,7 +809,7 @@ def render_heatmap_png(sim: SimulationResult, output_path, *, width=768, height=
         _safe_source_name(_field(sim, "source_name", "")),
         extra,
     )
-    _paint_legend(canvas, width, height, _heat_legend_entries(peak))
+    _paint_heat_legend(canvas, width, height, peak)
     return _write_png(output_path, canvas)
 
 
@@ -891,121 +932,19 @@ def _risk_cells(points):
 # Demo gallery
 # ---------------------------------------------------------------------------
 
-_DEMO_CENTER = 128.0
-_DEMO_AREA = math.pi * (1.75 / 2.0) ** 2
 
+def run_demo_gallery(output_dir, *, profile="bambu_p2s"):
+    """Render the six-scenario demo gallery into ``output_dir``.
 
-def _demo_writer(lines):
-    """Return ``(travel, extrude)`` closures that append to ``lines``."""
-
-    state = {"x": 0.0, "y": 0.0, "e": 0.0}
-
-    def travel(tx, ty, feed=6000):
-        lines.append("G1 X%.3f Y%.3f F%d" % (tx, ty, feed))
-        state["x"], state["y"] = float(tx), float(ty)
-
-    def extrude(tx, ty, feed=1200.0):
-        distance = math.hypot(tx - state["x"], ty - state["y"])
-        state["e"] += distance * 0.45 * 0.2 / _DEMO_AREA
-        lines.append(
-            "G1 X%.3f Y%.3f E%.5f F%.0f"
-            % (tx, ty, state["e"], feed)
-        )
-        state["x"], state["y"] = float(tx), float(ty)
-
-    return travel, extrude
-
-
-def _demo_square(travel, extrude, center_x, center_y, size):
-    half = size / 2.0
-    travel(center_x - half, center_y - half)
-    extrude(center_x + half, center_y - half)
-    extrude(center_x + half, center_y + half)
-    extrude(center_x - half, center_y + half)
-    extrude(center_x - half, center_y - half)
-
-
-def _demo_clean_gcode(layers=14, size=72.0):
-    lines = ["; printguard demo: clean tower", "M82", "G90", "G28", "G92 E0", "M104 S210"]
-    travel, extrude = _demo_writer(lines)
-    for index in range(layers):
-        lines.append("G1 Z%.3f F600" % (0.2 * (index + 1)))
-        lines.append("; TYPE:Outer wall")
-        _demo_square(travel, extrude, _DEMO_CENTER, _DEMO_CENTER, size)
-        lines.append("; TYPE:Internal infill")
-        extrude(_DEMO_CENTER + size / 2.0, _DEMO_CENTER)
-    return "\n".join(lines) + "\n"
-
-
-def _demo_collision_gcode(layers=100, size=52.0):
-    lines = ["; printguard demo: tall tower plus low traverse", "M82", "G90", "G28", "G92 E0"]
-    travel, extrude = _demo_writer(lines)
-    for index in range(layers):
-        lines.append("G1 Z%.3f F600" % (0.2 * (index + 1)))
-        lines.append("; TYPE:Outer wall")
-        _demo_square(travel, extrude, _DEMO_CENTER, _DEMO_CENTER, size)
-    lines.append("G1 Z0.200 F600")
-    lines.append("; TYPE:Internal infill")
-    travel(_DEMO_CENTER - 40.0, _DEMO_CENTER, feed=6000)
-    extrude(_DEMO_CENTER + 40.0, _DEMO_CENTER)
-    return "\n".join(lines) + "\n"
-
-
-def _demo_out_of_bounds_gcode(size=70.0):
-    lines = ["; printguard demo: out of bounds travel", "M82", "G90", "G28", "G92 E0", "M104 S210"]
-    travel, extrude = _demo_writer(lines)
-    lines.append("G1 Z0.200 F600")
-    lines.append("; TYPE:Internal infill")
-    _demo_square(travel, extrude, _DEMO_CENTER, _DEMO_CENTER, size)
-    travel(999.0, _DEMO_CENTER)
-    return "\n".join(lines) + "\n"
-
-
-def run_demo_gallery(output_dir, *, width=900, height=760):
-    """Simulate three demo jobs and write a heatmap plus tracker for each.
-
-    Returns a small summary dict.  This is what ``printguard demo`` wraps.
+    The gallery itself lives in :mod:`printguard.demo`, next to the scenario
+    builders, so the images can never drift from :data:`DEMO_SCENARIOS`.  This
+    wrapper exists because the gallery was published from this module first;
+    it delegates rather than keeping a second, smaller scenario set.
     """
 
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    from .demo import run_demo_gallery as _gallery
 
-    scenarios = (
-        ("clean_tower", _demo_clean_gcode()),
-        ("tall_tower_low_traverse", _demo_collision_gcode()),
-        ("out_of_bounds", _demo_out_of_bounds_gcode()),
-    )
-
-    summaries = []
-    results = {}
-    for name, gcode in scenarios:
-        sim = simulate(gcode, profile="generic_corexy_256")
-        sim.source_name = "demo_%s.gcode" % name
-        results[name] = sim
-        png_path = render_heatmap_png(
-            sim, out / ("%s_heatmap.png" % name), width=width, height=height
-        )
-        html_path = render_html_inspector(
-            sim, out / ("%s.html" % name), title="PrintGuard demo: %s" % name
-        )
-        summaries.append(
-            {
-                "name": name,
-                "verdict": sim.verdict,
-                "findings": len(sim.findings),
-                "heatmap": str(png_path),
-                "tracker": str(html_path),
-            }
-        )
-
-    clean = results.get("clean_tower")
-    worst = results.get("out_of_bounds") or results.get("tall_tower_low_traverse")
-    if clean is not None and worst is not None:
-        render_delta_png(
-            clean, worst, out / "clean_to_risk_delta.png", width=width, height=height
-        )
-
-    return {"output_dir": str(out), "scenarios": summaries}
+    return _gallery(output_dir, profile=profile)
 
 
 # ---------------------------------------------------------------------------

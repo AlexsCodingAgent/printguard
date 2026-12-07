@@ -14,9 +14,18 @@ import inspect
 import math
 import os
 import re
+import stat
+import tempfile
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+_MAX_3MF_ARCHIVE_BYTES = 256 * 1024 * 1024
+_MAX_3MF_MEMBER_BYTES = 64 * 1024 * 1024
+_MAX_3MF_PLATE_BYTES = 32 * 1024 * 1024
+_MAX_3MF_EXPANDED_BYTES = 512 * 1024 * 1024
+_MAX_3MF_MEMBERS = 4096
+_3MF_COPY_CHUNK = 64 * 1024
 
 # Cross-section of 1.75 mm filament: pi * (1.75 / 2) ** 2.
 FILAMENT_AREA_MM2 = 2.405
@@ -348,7 +357,11 @@ def _is_polymer_swap(params: dict[str, float], materials: list[str]) -> bool:
         return True
     a_value = params.get("A")
     b_value = params.get("B")
-    if a_value is not None and b_value is not None:
+    if (
+        a_value is not None
+        and b_value is not None
+        and int(a_value) != int(b_value)
+    ):
         for base in (1, 0):
             a_index = int(a_value) - base
             b_index = int(b_value) - base
@@ -358,6 +371,8 @@ def _is_polymer_swap(params: dict[str, float], materials: list[str]) -> bool:
                 return (
                     _is_pla(a_material) and _is_petg(b_material)
                 ) or (_is_petg(a_material) and _is_pla(b_material))
+    # A and B are flags in many slicers, so fall back to the file-level
+    # material set whenever the pair is absent, equal, or unmappable.
     return any(_is_pla(m) for m in materials) and any(_is_petg(m) for m in materials)
 
 
@@ -444,7 +459,7 @@ def _rewrite(
         effective = info.f if info.f > 0 else (out_feed or _DEFAULT_FEED_MM_MIN)
         new_feed = effective
 
-        if info.top and info.extrude and new_feed > top_cap + 1e-9:
+        if info.top and new_feed > top_cap + 1e-9:
             new_feed = top_cap
             top_count += 1
 
@@ -552,41 +567,101 @@ def _fix_gcode_file(source: Path, destination: Path, **params) -> list[str]:
     return changes
 
 
-def _fix_3mf_file(source: Path, destination: Path, **params) -> list[str]:
-    # Read every member first so that writing to the source path is safe.
-    with zipfile.ZipFile(source, "r") as archive:
-        members = []
-        for info in archive.infolist():
-            norm = info.filename.replace("\\", "/")
-            if norm.startswith("/") or ".." in norm.split("/"):
-                raise ValueError(f"unsafe 3MF member: {info.filename!r}")
-            members.append((info, archive.read(info.filename)))
-
-    changes: list[str] = []
+def _bounded_3mf_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    members = archive.infolist()
+    if len(members) > _MAX_3MF_MEMBERS:
+        raise ValueError("3MF member count exceeds repair limit")
+    names: set[str] = set()
+    folded_names: set[str] = set()
+    expanded = 0
     found_plate = False
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as output:
-        for info, data in members:
-            if _PLATE_MEMBER_RE.match(info.filename):
-                found_plate = True
-                text = data.decode("utf-8", errors="replace")
-                repaired, member_changes = _fix_text(
-                    text, prefix=f"{info.filename}: ", **params
-                )
-                changes.extend(member_changes)
-                data = repaired.encode("utf-8")
-
-            member = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-            member.compress_type = info.compress_type
-            member.external_attr = info.external_attr
-            member.internal_attr = info.internal_attr
-            member.create_system = info.create_system
-            member.comment = info.comment
-            output.writestr(member, data)
-
+    for info in members:
+        norm = info.filename.replace("\\", "/")
+        folded = norm.casefold()
+        if (
+            norm.startswith("/")
+            or (len(norm) > 1 and norm[1] == ":")
+            or ".." in norm.split("/")
+            or norm in names
+            or folded in folded_names
+        ):
+            raise ValueError(f"unsafe or duplicate 3MF member: {info.filename!r}")
+        names.add(norm)
+        folded_names.add(folded)
+        if info.file_size < 0:
+            raise ValueError(f"invalid 3MF member size: {info.filename!r}")
+        plate = bool(_PLATE_MEMBER_RE.fullmatch(info.filename))
+        limit = _MAX_3MF_PLATE_BYTES if plate else _MAX_3MF_MEMBER_BYTES
+        expanded += info.file_size
+        if info.file_size > limit or expanded > _MAX_3MF_EXPANDED_BYTES:
+            raise ValueError("3MF expansion exceeds repair limit")
+        found_plate |= plate
     if not found_plate:
         raise ValueError("3MF archive contains no Metadata/plate_*.gcode member")
+    return members
 
+
+def _fix_3mf_file(source: Path, destination: Path, **params) -> list[str]:
+    changes: list[str] = []
+    temporary: Path | None = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(source, flags), "rb") as raw:
+            info = os.fstat(raw.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_3MF_ARCHIVE_BYTES:
+                raise ValueError("3MF input must be a regular bounded archive")
+            with zipfile.ZipFile(raw, "r") as archive:
+                members = _bounded_3mf_members(archive)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                fd, name = tempfile.mkstemp(
+                    prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+                )
+                temporary = Path(name)
+                with os.fdopen(fd, "w+b") as staging:
+                    with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as output:
+                        remaining = _MAX_3MF_EXPANDED_BYTES
+                        for entry in members:
+                            member = zipfile.ZipInfo(entry.filename, date_time=entry.date_time)
+                            member.compress_type = entry.compress_type
+                            member.external_attr = entry.external_attr
+                            member.internal_attr = entry.internal_attr
+                            member.create_system = entry.create_system
+                            member.comment = entry.comment
+
+                            with archive.open(entry) as incoming:
+                                if _PLATE_MEMBER_RE.fullmatch(entry.filename):
+                                    data = incoming.read(entry.file_size + 1)
+                                    if len(data) != entry.file_size:
+                                        raise ValueError("3MF plate length does not match inventory")
+                                    text = data.decode("utf-8", errors="replace")
+                                    repaired, member_changes = _fix_text(
+                                        text, prefix=f"{entry.filename}: ", **params
+                                    )
+                                    payload = repaired.encode("utf-8")
+                                    if len(payload) > min(remaining, _MAX_3MF_PLATE_BYTES):
+                                        raise ValueError("Repaired 3MF plate exceeds output limit")
+                                    changes.extend(member_changes)
+                                    remaining -= len(payload)
+                                    output.writestr(member, payload)
+                                    continue
+
+                                size = 0
+                                with output.open(member, "w") as target:
+                                    while chunk := incoming.read(_3MF_COPY_CHUNK):
+                                        size += len(chunk)
+                                        if size > entry.file_size or len(chunk) > remaining:
+                                            raise ValueError("3MF member exceeds output limit")
+                                        remaining -= len(chunk)
+                                        target.write(chunk)
+                                if size != entry.file_size:
+                                    raise ValueError("3MF member length does not match inventory")
+                    staging.flush()
+                    os.fsync(staging.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return changes
 
 

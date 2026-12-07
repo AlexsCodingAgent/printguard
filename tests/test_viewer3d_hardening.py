@@ -344,7 +344,7 @@ def _inline_scripts(html_text: str) -> list[str]:
 
 
 def _reject_json_constant(token: str):
-    raise AssertionError("non-finite JSON constant %r leaked into the payload" % token)
+    raise AssertionError(f"non-finite JSON constant {token!r} leaked into the payload")
 
 
 def _embedded_payload(html_text: str) -> dict:
@@ -367,12 +367,12 @@ def _nonfinite_paths(value, path: str = "payload") -> list[str]:
     if isinstance(value, dict):
         found = []
         for key, item in value.items():
-            found.extend(_nonfinite_paths(item, "%s.%s" % (path, key)))
+            found.extend(_nonfinite_paths(item, f"{path}.{key}"))
         return found
     if isinstance(value, (list, tuple)):
         found = []
         for index, item in enumerate(value):
-            found.extend(_nonfinite_paths(item, "%s[%d]" % (path, index)))
+            found.extend(_nonfinite_paths(item, f"{path}[{index}]"))
         return found
     return []
 
@@ -388,6 +388,7 @@ def _playwright_python() -> Path | None:
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     return python_bin if probe.returncode == 0 else None
 
@@ -398,7 +399,7 @@ def test_headless_canvas3d_fallback_hooks_and_top_down_mode(tmp_path):
     html_3d = viewer3d.render_3d_html_inspector(sim, tmp_path / "cinema_3d.html", mode="3d")
     text_3d = html_3d.read_text(encoding="utf-8")
     for hook in _CANVAS3D_HOOKS:
-        assert hook in text_3d, "missing no-WebGL Canvas3D fallback hook: %s" % hook
+        assert hook in text_3d, f"missing no-WebGL Canvas3D fallback hook: {hook}"
     assert '"mode":"3d"' in text_3d
     assert "http://" not in text_3d and "https://" not in text_3d
     assert text_3d.count("<canvas") >= 3
@@ -422,13 +423,14 @@ def test_headless_canvas3d_fallback_hooks_and_top_down_mode(tmp_path):
         for index, page_text in enumerate((text_3d, text_2d)):
             scripts = _inline_scripts(page_text)
             assert len(scripts) == 1
-            js_file = tmp_path / ("cinema_mode_%d.js" % index)
+            js_file = tmp_path / f"cinema_mode_{index}.js"
             js_file.write_text(scripts[0], encoding="utf-8")
             check = subprocess.run(
                 [node_bin, "--check", str(js_file)],
                 capture_output=True,
                 text=True,
                 timeout=120,
+                check=False,
             )
             assert check.returncode == 0, check.stderr
 
@@ -453,9 +455,10 @@ def test_chrome_without_webgl_renders_canvas3d_badge_and_plays_cleanly(tmp_path)
         capture_output=True,
         text=True,
         timeout=300,
+        check=False,
     )
     if proc.returncode != 0:
-        combined = ("%s\n%s" % (proc.stdout, proc.stderr)).lower()
+        combined = f"{proc.stdout}\n{proc.stderr}".lower()
         environment_markers = (
             "executable doesn't exist",
             "browser type.launch",
@@ -467,8 +470,8 @@ def test_chrome_without_webgl_renders_canvas3d_badge_and_plays_cleanly(tmp_path)
             "permission denied",
         )
         if any(marker in combined for marker in environment_markers):
-            pytest.skip("local Chromium/Playwright launch is unavailable: %s" % combined[-400:])
-        pytest.fail("Playwright probe failed: %s" % combined[-2000:])
+            pytest.skip(f"local Chromium/Playwright launch is unavailable: {combined[-400:]}")
+        pytest.fail(f"Playwright probe failed: {combined[-2000:]}")
 
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     assert lines, "Playwright probe produced no report"
@@ -528,7 +531,7 @@ def test_malformed_layer_markers_never_crash_parse_simulate_or_render(tmp_path):
         assert sim.verdict in ("PASS", "WARN", "FAIL")
         for frame in sim.animation_trace:
             for key in ("x0", "y0", "z0", "x1", "y1", "z1", "t", "spd", "flw"):
-                assert math.isfinite(float(frame[key])), "non-finite frame %s" % key
+                assert math.isfinite(float(frame[key])), f"non-finite frame {key}"
 
         payload = viewer3d.build_viewer_payload(sim)
         assert payload["meta"]["layers"] >= 0
@@ -537,7 +540,7 @@ def test_malformed_layer_markers_never_crash_parse_simulate_or_render(tmp_path):
         json.dumps(payload, allow_nan=False)
 
         html_out = viewer3d.render_3d_html_inspector(
-            sim, tmp_path / ("malformed_%d.html" % sim.move_count)
+            sim, tmp_path / f"malformed_{sim.move_count}.html"
         )
         html_text = html_out.read_text(encoding="utf-8")
         assert "<canvas" in html_text
@@ -553,17 +556,17 @@ def test_malformed_layer_markers_never_crash_parse_simulate_or_render(tmp_path):
 @pytest.mark.parametrize("value", ("NaN", "-nan", "Inf", "+inf", "-inf", "1e309"))
 def test_parse_gcode_rejects_nonfinite_axis_values(axis, value):
     with pytest.raises(ValueError):
-        parser.parse_gcode("G1 %s%s\n" % (axis, value))
+        parser.parse_gcode(f"G1 {axis}{value}\n")
     with pytest.raises(ValueError):
-        parser.parse_gcode("G0 X1 %s%s\n" % (axis, value))
+        parser.parse_gcode(f"G0 X1 {axis}{value}\n")
 
 
 @pytest.mark.parametrize("value", ("NaN", "-nan", "Inf", "+inf", "-inf", "1e309"))
 def test_parse_gcode_rejects_nonfinite_arc_parameters(value):
     with pytest.raises(ValueError):
-        parser.parse_gcode("G2 X10 Y10 I%s J0\n" % value)
+        parser.parse_gcode(f"G2 X10 Y10 I{value} J0\n")
     with pytest.raises(ValueError):
-        parser.parse_gcode("G3 X10 Y10 R%s\n" % value)
+        parser.parse_gcode(f"G3 X10 Y10 R{value}\n")
 
 
 def test_nan_and_infinity_simulation_result_is_sanitized_for_strict_json(tmp_path):
