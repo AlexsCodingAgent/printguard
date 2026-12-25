@@ -86,6 +86,13 @@ class PrinterProfile:
     max_jerk_mm_s: float
     vfa_band_hz: tuple[float, float]
     zones: tuple[ToolheadZone, ...]
+    #: True for machines with a nozzle per tool (FlashForge Creator 5 Pro,
+    #: toolchanger / IDEX class): a colour swap does not need a purge volume
+    #: because the new filament never enters the old nozzle.
+    independent_toolheads: bool = False
+    #: False when a multi-colour job may legitimately run without a prime
+    #: tower (independent toolheads, or a by-object plate).
+    requires_prime_tower: bool = True
 
     # -- bed geometry -----------------------------------------------------
 
@@ -199,6 +206,8 @@ class PrinterProfile:
             "vfa_band_hz": list(self.vfa_band_hz),
             "usable_bounds_xy": list(self.usable_bounds_xy()),
             "zones": [zone.to_dict() for zone in self.zones],
+            "independent_toolheads": self.independent_toolheads,
+            "requires_prime_tower": self.requires_prime_tower,
         }
 
 
@@ -294,6 +303,16 @@ _GENERIC_COREXY_ZONES = (
     _zone("duct_shroud", 4.5, 26.0, 23.0, 23.0, 32.0, 40.0),
     _gantry(26.0, 256.0, 256.0),
 )
+
+# --- FlashForge Creator 5 Pro (4 independent toolheads) -------------------
+# Bed / usable volume / flow limits read from the machine's own Orca presets
+# (print-designs/benchy-dualprint/slicer/machine_c5_safe.json + fil_c5_slot*.json:
+# 256^3, printable_area 0..256, PLA 12 mm3/s, PETG 18 mm3/s).
+# The shroud zones are the generic CoreXY widths as a deliberately wide
+# placeholder: the C5P toolhead has not been calipered, and an over-wide
+# envelope errs toward flagging rather than missing a crash.  Replace them
+# with measured values when available.
+_C5P_ZONES = _GENERIC_COREXY_ZONES
 
 
 _PROFILE_LIST = (
@@ -433,6 +452,25 @@ _PROFILE_LIST = (
         vfa_band_hz=(40.0, 60.0),
         zones=_GENERIC_COREXY_ZONES,
     ),
+    PrinterProfile(
+        id="flashforge_c5p",
+        name="FlashForge Creator 5 Pro",
+        bed_x_mm=256.0,
+        bed_y_mm=256.0,
+        bed_z_mm=256.0,
+        usable_x_mm=256.0,
+        usable_y_mm=256.0,
+        usable_z_mm=256.0,
+        safety_margin_mm=1.5,
+        max_flow_pla_mm3_s=12.0,
+        max_flow_petg_mm3_s=18.0,
+        max_accel_mm_s2=3000.0,
+        max_jerk_mm_s=8.0,
+        vfa_band_hz=(40.0, 60.0),
+        zones=_C5P_ZONES,
+        independent_toolheads=True,
+        requires_prime_tower=False,
+    ),
 )
 
 
@@ -480,6 +518,14 @@ _ALIASES: dict[str, str] = {
     "voron_24": "voron_24_350",
     "voron_24_350": "voron_24_350",
     "voron_2_4": "voron_24_350",
+    # FlashForge Creator 5 Pro
+    "c5p": "flashforge_c5p",
+    "c5pro": "flashforge_c5p",
+    "c5_pro": "flashforge_c5p",
+    "flashforge": "flashforge_c5p",
+    "flashforge_c5p": "flashforge_c5p",
+    "creator5": "flashforge_c5p",
+    "creator_5_pro": "flashforge_c5p",
     # Generic
     "generic": "generic_corexy_256",
     "corexy": "generic_corexy_256",

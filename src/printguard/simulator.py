@@ -222,6 +222,10 @@ _DEFAULT_LINE_WIDTH_MM = 0.42
 _TOP_SKIN_LIMIT_MM_S = 205.0
 _TOP_SKIN_LIMIT_DARK_MM_S = 90.0
 _FLOAT_MIN_RUN_MM = 4.0
+#: A run explicitly tagged ``Bridge`` / ``Internal Bridge`` may span further
+#: than an ordinary unsupported wall before it is a FAIL.  Un-tagged runs keep
+#: the 4 mm limit: a feature tag has to be earned by the slice, not assumed.
+_MAX_BRIDGE_SPAN_MM = 16.0
 _FLOAT_MIN_GAP_MM = 0.5
 _SHORT_LAYER_S = 6.0
 _MIN_FLUSH_MM3 = 700.0
@@ -745,6 +749,136 @@ def _family(material: str) -> str:
     return text
 
 
+def _flow_limit_for(family: str, prof) -> float:
+    """Volumetric flow ceiling for one material family on ``prof``."""
+
+    return prof.max_flow_petg_mm3_s if "PETG" in family else prof.max_flow_pla_mm3_s
+
+
+def _closest_point_on_segment(
+    px: float, py: float, x0: float, y0: float, x1: float, y1: float
+) -> tuple[float, float]:
+    dx = x1 - x0
+    dy = y1 - y0
+    length_sq = dx * dx + dy * dy
+    if length_sq <= 1e-18:
+        return (x0, y0)
+    t = ((px - x0) * dx + (py - y0) * dy) / length_sq
+    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return (x0 + t * dx, y0 + t * dy)
+
+
+def _swept_toolhead_collision(
+    hm: "_HeightMap",
+    prof,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    z: float,
+    reach: float,
+) -> tuple[float, float, float, float] | None:
+    """Worst toolhead collision over the whole XY move, not just its endpoint.
+
+    For every printed cell above ``z``, the nozzle positions that would put
+    that cell inside the toolhead envelope form an axis-aligned rectangle.
+    The move collides if its segment intersects one of those rectangles.
+    This catches a long travel that crosses a tall feature and ends clear of
+    it — the legacy endpoint-only check reported that as clear.
+
+    The coarse height map is used only to find candidate 4 mm blocks; every
+    hit is confirmed on the fine (1 mm) height map so the reported clearance
+    matches the endpoint test to a fraction of a millimetre.
+    """
+
+    res = hm.res
+    nx = hm.nx
+    cres = hm.cres
+    cnx = hm.cnx
+    cny = hm.cny
+    coarse = hm.coarse
+    data = hm.data
+    pad = prof.safety_margin_mm
+    min_x = x0 if x0 <= x1 else x1
+    max_x = x1 if x0 <= x1 else x0
+    min_y = y0 if y0 <= y1 else y1
+    max_y = y1 if y0 <= y1 else y0
+    cx0 = max(0, int((min_x - reach) / cres))
+    cx1 = min(cnx - 1, int((max_x + reach) / cres))
+    cy0 = max(0, int((min_y - reach) / cres))
+    cy1 = min(cny - 1, int((max_y + reach) / cres))
+    if cx1 < cx0 or cy1 < cy0:
+        return None
+
+    best: tuple[float, float, float, float] | None = None
+    for cy in range(cy0, cy1 + 1):
+        base = cy * cnx
+        for cx in range(cx0, cx1 + 1):
+            coarse_height = coarse[base + cx]
+            if coarse_height - z <= 0.05:
+                continue
+            # Cheap block-level reject (superset of its fine cells).
+            coarse_gap = coarse_height - z
+            cxn, cxp, cyn, cyp = prof.directional_clearance_mm(coarse_gap)
+            if not math.isfinite(cxn):
+                continue
+            ox = (cx + 0.5) * cres
+            oy = (cy + 0.5) * cres
+            slack = pad + cres
+            if (
+                _clip_to_rect(
+                    x0, y0, x1, y1,
+                    ox - cxp - slack, oy - cyp - slack,
+                    ox + cxn + slack, oy + cyn + slack,
+                )
+                is None
+            ):
+                continue
+            # Confirm on the fine grid.
+            ix0 = max(0, int(cx * cres / res))
+            iy0 = max(0, int(cy * cres / res))
+            ix1 = min(nx - 1, int((cx + 1) * cres / res) - 1)
+            iy1 = min(hm.ny - 1, int((cy + 1) * cres / res) - 1)
+            ix1 = max(ix1, ix0)
+            iy1 = max(iy1, iy0)
+            for iy in range(iy0, iy1 + 1):
+                row = iy * nx
+                fy = (iy + 0.5) * res
+                for ix in range(ix0, ix1 + 1):
+                    height = data[row + ix]
+                    gap = height - z
+                    if gap <= 0.05:
+                        continue
+                    xn, xp, yn, yp = prof.directional_clearance_mm(gap)
+                    if not math.isfinite(xn):
+                        continue
+                    fx = (ix + 0.5) * res
+                    if (
+                        _clip_to_rect(
+                            x0, y0, x1, y1,
+                            fx - xp - pad, fy - yp - pad,
+                            fx + xn + pad, fy + yn + pad,
+                        )
+                        is None
+                    ):
+                        continue
+                    near_x, near_y = _closest_point_on_segment(
+                        fx, fy, x0, y0, x1, y1
+                    )
+                    collides, clearance = prof.collides_directional(
+                        fx - near_x, fy - near_y, gap, pad
+                    )
+                    if not collides:
+                        continue
+                    if best is None or (gap, -clearance) > (best[0], -best[1]):
+                        best = (gap, clearance, fx, fy)
+    return best
+
+
+def _is_bridge_feature(feature: str) -> bool:
+    return "bridge" in str(feature).lower()
+
+
 # ---------------------------------------------------------------------------
 # Layer support analysis
 # ---------------------------------------------------------------------------
@@ -881,6 +1015,7 @@ def _layer_float_runs(
                         "s_end": s_at,
                         "gap": gap_mm,
                         "bridged": bridged,
+                        "bridge_feature": _is_bridge_feature(mv.feature_type),
                         "x": px,
                         "y": py,
                         "z": z1,
@@ -890,6 +1025,10 @@ def _layer_float_runs(
                     current["s_end"] = s_at
                     current["gap"] = min(current["gap"], gap_mm)
                     current["bridged"] = current["bridged"] and bridged
+                    current["bridge_feature"] = (
+                        current["bridge_feature"]
+                        and _is_bridge_feature(mv.feature_type)
+                    )
             last_point = (x1, y1)
         s += length
 
@@ -1104,11 +1243,14 @@ def simulate(
     materials = [str(item).upper() for item in parsed.materials] or ["PLA"]
     primary = materials[0]
     primary_family = _family(primary)
-    flow_limit = (
-        prof.max_flow_petg_mm3_s
-        if "PETG" in primary_family
-        else prof.max_flow_pla_mm3_s
-    )
+    flow_limit = _flow_limit_for(primary_family, prof)
+    max_tool = max((mv.tool for mv in moves), default=0)
+    flow_limit_by_tool: list[float] = []
+    material_by_tool: list[str] = []
+    for tool_index in range(max(1, max_tool + 1)):
+        material = materials[tool_index] if tool_index < len(materials) else primary
+        material_by_tool.append(material)
+        flow_limit_by_tool.append(_flow_limit_for(_family(material), prof))
     top_limit = (
         _TOP_SKIN_LIMIT_DARK_MM_S if dark_filament else _TOP_SKIN_LIMIT_MM_S
     )
@@ -1477,6 +1619,13 @@ def simulate(
                 continue
             if run["bridged"]:
                 continue
+            # A slice-tagged bridge is a designed span, not an accident.  A
+            # long run (over 16 mm) still fails as an unsupported extrusion.
+            if (
+                run.get("bridge_feature")
+                and run["length_mm"] <= _MAX_BRIDGE_SPAN_MM
+            ):
+                continue
             add(
                 "FLOATING_EXTRUSION",
                 "FAIL",
@@ -1590,7 +1739,11 @@ def simulate(
             _sweeps_printed = (
                 global_max_z > 0.5
                 and z1 < global_max_z - 0.5
-                and (abs(dx) > 1e-9 or abs(dy) > 1e-9)
+                and (
+                    abs(dx) > 1e-9
+                    or abs(dy) > 1e-9
+                    or z1 < z0 - 1e-6
+                )
                 and _touches_bed
             )
             if not ((is_extrude and _touches_bed) or _sweeps_printed):
@@ -1739,9 +1892,11 @@ def simulate(
                 )
 
         # -- 1. swept-volume collision ------------------------------------
-        # A Z-only move has no plan displacement, so it cannot sweep into
-        # anything: the nozzle is already at that XY.  Skipping it stops every
-        # explicit Z hop and layer change from reading as an XY collision.
+        # The height map is tested across the whole moved segment, not just
+        # its endpoint, so a long travel cannot jump over a tall feature.
+        # Pure Z descents at a fixed XY are also tested: a G1 Z below the
+        # local printed top drives the toolhead into material (the old
+        # "Z-only is inert" rule let an absolute park/plunge pass silently).
         if (
             not housekeeping_move
             and z1 < global_max_z - 0.5
@@ -1772,50 +1927,117 @@ def simulate(
                         index,
                     )
                 else:
-                    collides, clearance = prof.collides_directional(
-                        px - x1, py - y1, gap, prof.safety_margin_mm
+                    swept = _swept_toolhead_collision(
+                        hm, prof, x0, y0, x1, y1, z1, reach
                     )
-                    if clearance < min_clearance:
-                        min_clearance = clearance
-                    if collides:
+                    if swept is not None:
+                        gap_hit, clearance, hit_x, hit_y = swept
+                        if clearance < min_clearance:
+                            min_clearance = clearance
                         add(
                             "COLLISION_TOOLHEAD",
                             "FAIL",
                             layer,
-                            px,
-                            py,
+                            hit_x,
+                            hit_y,
                             z1,
                             "The toolhead envelope intersects printed material.",
                             "Add a Z hop, reorder the print, or clear the "
                             "toolhead path around this feature.",
                             {
                                 "clearance_mm": round(clearance, 2),
-                                "gap_mm": round(gap, 2),
+                                "gap_mm": round(gap_hit, 2),
                             },
                             index,
                         )
-                    elif (
-                        clearance
-                        < prof.safety_margin_mm + _TIGHT_CLEARANCE_BAND_MM
-                    ):
-                        add(
-                            "TIGHT_CLEARANCE",
-                            "WARN",
-                            layer,
-                            px,
-                            py,
-                            z1,
-                            "Toolhead clearance is inside the warning band above "
-                            "the safety margin.",
-                            "Raise the safety margin or reduce the duct reach "
-                            "in the profile for this machine.",
-                            {
-                                "clearance_mm": round(clearance, 2),
-                                "margin_mm": prof.safety_margin_mm,
-                                "band_mm": _TIGHT_CLEARANCE_BAND_MM,
-                            },
-                            index,
+                    else:
+                        # Fall back to the endpoint contact point for the
+                        # warning band (and for a peak the sweep did not hit).
+                        collides, clearance = prof.collides_directional(
+                            px - x1, py - y1, gap, prof.safety_margin_mm
                         )
+                        if clearance < min_clearance:
+                            min_clearance = clearance
+                        if collides:
+                            add(
+                                "COLLISION_TOOLHEAD",
+                                "FAIL",
+                                layer,
+                                px,
+                                py,
+                                z1,
+                                "The toolhead envelope intersects printed material.",
+                                "Add a Z hop, reorder the print, or clear the "
+                                "toolhead path around this feature.",
+                                {
+                                    "clearance_mm": round(clearance, 2),
+                                    "gap_mm": round(gap, 2),
+                                },
+                                index,
+                            )
+                        elif (
+                            clearance
+                            < prof.safety_margin_mm + _TIGHT_CLEARANCE_BAND_MM
+                        ):
+                            add(
+                                "TIGHT_CLEARANCE",
+                                "WARN",
+                                layer,
+                                px,
+                                py,
+                                z1,
+                                "Toolhead clearance is inside the warning band above "
+                                "the safety margin.",
+                                "Raise the safety margin or reduce the duct reach "
+                                "in the profile for this machine.",
+                                {
+                                    "clearance_mm": round(clearance, 2),
+                                    "margin_mm": prof.safety_margin_mm,
+                                    "band_mm": _TIGHT_CLEARANCE_BAND_MM,
+                                },
+                                index,
+                            )
+        elif (
+            not housekeeping_move
+            and z1 < global_max_z - 0.5
+            and z1 < z0 - 1e-6
+            and abs(dx) <= 1e-9
+            and abs(dy) <= 1e-9
+        ):
+            collision_checks += 1
+            peak, px, py = hm.rect_max(
+                x1 - reach,
+                y1 - reach,
+                x1 + reach,
+                y1 + reach,
+                near=(x1, y1),
+            )
+            gap = peak - z1
+            if gap > 0.05:
+                collides, clearance = prof.collides_directional(
+                    px - x1, py - y1, gap, prof.safety_margin_mm
+                )
+                if clearance < min_clearance:
+                    min_clearance = clearance
+                if collides:
+                    add(
+                        "COLLISION_TOOLHEAD",
+                        "FAIL",
+                        layer,
+                        px,
+                        py,
+                        z1,
+                        "Vertical descent drives the toolhead into already "
+                        "printed material.",
+                        "Never lower Z over a finished part: raise clear, move "
+                        "away, then lower (G91 relative lift before any park).",
+                        {
+                            "clearance_mm": round(clearance, 2),
+                            "gap_mm": round(gap, 2),
+                            "descent_mm": round(z0 - z1, 2),
+                        },
+                        index,
+                    )
 
         # -- 2. floating / unsupported extrusion --------------------------
         # Charged per height-map cell by resolve_layer(), not per move and not
@@ -1867,7 +2089,13 @@ def simulate(
                 flow = extrude * FILAMENT_AREA_MM2 / dt
                 if flow > max_flow:
                     max_flow = flow
-                if flow > flow_limit:
+                if 0 <= mv.tool < len(flow_limit_by_tool):
+                    limit_here = flow_limit_by_tool[mv.tool]
+                    material_here = material_by_tool[mv.tool]
+                else:
+                    limit_here = flow_limit
+                    material_here = primary
+                if flow > limit_here:
                     add(
                         "OVER_VOLUMETRIC_FLOW",
                         "FAIL",
@@ -1880,8 +2108,8 @@ def simulate(
                         "raise the profile flow limit after a flow test.",
                         {
                             "flow_mm3_s": round(flow, 2),
-                            "limit_mm3_s": flow_limit,
-                            "material": primary,
+                            "limit_mm3_s": limit_here,
+                            "material": material_here,
                         },
                         index,
                     )
@@ -2251,7 +2479,7 @@ def simulate(
     purge_total = 0.0
     known_swaps = 0
     unknown_swaps = 0
-    for event in parsed.flush_events:
+    for event in (() if prof.independent_toolheads else parsed.flush_events):
         from_family = _family(event.from_material)
         to_family = _family(event.to_material)
         if from_family != to_family:
@@ -2424,14 +2652,25 @@ def simulate(
         diff_list = archive_meta.get("different_settings_to_system")
         diff_0 = str(diff_list[0]) if isinstance(diff_list, list) and diff_list else ""
         diff_tokens = {tok.strip() for tok in diff_0.split(";") if tok.strip()}
-        if is_multicolor and ept_raw in ("0", "false") and "enable_prime_tower" not in diff_tokens:
+        if (
+            is_multicolor
+            and prof.requires_prime_tower
+            and ept_raw in ("0", "false")
+            and "enable_prime_tower" not in diff_tokens
+        ):
             drift_issues.append(
                 "enable_prime_tower is disabled without being listed in different_settings_to_system"
             )
             drift_metrics["enable_prime_tower"] = archive_meta.get("enable_prime_tower")
             drift_metrics["different_settings_to_system_0"] = diff_0
 
-        if is_multicolor and tool_swaps > 0 and ept_raw in ("1", "true") and pt_x1 <= pt_x0:
+        if (
+            is_multicolor
+            and prof.requires_prime_tower
+            and tool_swaps > 0
+            and ept_raw in ("1", "true")
+            and pt_x1 <= pt_x0
+        ):
             drift_issues.append(
                 "enable_prime_tower is enabled for a multi-tool print without prime-tower moves in G-code"
             )

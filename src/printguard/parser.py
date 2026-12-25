@@ -596,14 +596,28 @@ def load_gcode_or_3mf(
 
 
 def _merge_materials(materials: list[str], value: str) -> None:
-    known = {m.upper() for m in materials}
+    parts: list[str] = []
     for part in value.replace('"', "").replace("'", "").split(";"):
         item = sanitize_terminal_text(part).strip()
         if not item:
             continue
-        if item.upper() not in known:
-            materials.append(item)
-            known.add(item.upper())
+        parts.append(item)
+    if not parts:
+        return
+    if len(parts) > 1:
+        # A ``; filament_type = a;b;c;d`` line is POSITIONAL: index i is tool
+        # i.  De-duplicating it collapses [PETG,PETG,PLA,PLA] to [PETG,PLA]
+        # and every tool after the first repeat is mapped to the wrong
+        # material (a PLA move judged against PETG's flow limit).
+        if len(parts) >= len(materials):
+            materials[:] = parts
+        else:
+            for index, item in enumerate(parts):
+                materials[index] = item
+        return
+    item = parts[0]
+    if item.upper() not in {m.upper() for m in materials}:
+        materials.append(item)
 
 
 def _material_for(materials: list[str], index: int) -> str:
@@ -845,7 +859,12 @@ def parse_gcode_lines(
                     feature = raw_feature
                     if "brim" in feature.lower():
                         has_brim = True
-                elif "CHANGE_LAYER" in comment or "LAYER_CHANGE" in comment:
+                elif comment.startswith("CHANGE_LAYER") or comment.startswith(
+                    "LAYER_CHANGE"
+                ):
+                    # Orca/Klipper emits BEFORE_LAYER_CHANGE and
+                    # AFTER_LAYER_CHANGE around the real ;LAYER_CHANGE marker.
+                    # A substring match counted every real layer three times.
                     _promote_to_marker_mode()
                     layer += 1
                     if layer > MAX_LAYER_INDEX:

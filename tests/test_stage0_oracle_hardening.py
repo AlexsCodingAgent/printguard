@@ -339,8 +339,8 @@ def _tower_and_pass(
         ):
             e += size * 0.42 * 0.2 / 2.405
             lines.append(f"G1 X{x:.3f} Y{y:.3f} E{e:.5f} F1200")
+    lines.append("G1 X200.000 Y130.000 F6000")  # leave at the top, not the bed
     lines.append(f"G1 Z{sweep_z:.3f} F600")
-    lines.append("G1 X200.000 Y130.000 F6000")
     lines.append(f"G1 X{stop_x:.3f} Y130.000 F1200")
     return "\n".join(lines) + "\n"
 
@@ -390,8 +390,10 @@ def test_rect_max_reports_the_contacting_edge():
     assert near_x - far_x == pytest.approx(20.0, abs=1.2)
 
 
-def test_z_only_move_is_never_an_xy_collision():
-    """Round 2, defect 3: an explicit G1 Z hop cannot sweep into anything."""
+def test_z_only_move_is_inert_until_it_descends_into_printed_material():
+    """Round 2, defect 3 (revised): a Z hop above the top cannot sweep into
+    anything, but a G1 Z that drives the nozzle below the local printed top
+    is a toolhead crash at a fixed XY and must be flagged."""
 
     lines = list(HEAD)
     e = 0.0
@@ -401,18 +403,24 @@ def test_z_only_move_is_never_an_xy_collision():
         for x, y in ((140.0, 120.0), (140.0, 140.0), (120.0, 140.0), (120.0, 120.0)):
             e += 20 * 0.42 * 0.2 / 2.405
             lines.append(f"G1 X{x:.3f} Y{y:.3f} E{e:.5f} F1200")
-    # Sitting on the top corner: pure Z moves must be inert.
+    # Pure Z moves at or above the 6 mm top: inert.
     lines.append("G1 Z8.000 F600")
-    lines.append("G1 Z1.000 F600")
-    lines.append("G1 Z6.000 F600")
+    lines.append("G1 Z6.200 F600")
 
-    still = simulate("\n".join(lines) + "\n", profile="bambu_p2s")
+    above = simulate("\n".join(lines) + "\n", profile="bambu_p2s")
     assert not [
-        f for f in still.findings if f.code in {"COLLISION_TOOLHEAD", "TIGHT_CLEARANCE"}
-    ], [f.code for f in still.findings]
+        f for f in above.findings if f.code in {"COLLISION_TOOLHEAD", "TIGHT_CLEARANCE"}
+    ], [f.code for f in above.findings]
 
-    # Control: the same tower, moving in XY at a height below the top, collides.
+    # Control: descending to z=1 at the same XY drives 5.2 mm into the tower.
     lines.append("G1 Z1.000 F600")
+    into = simulate("\n".join(lines) + "\n", profile="bambu_p2s")
+    hits = [f for f in into.findings if f.code == "COLLISION_TOOLHEAD"]
+    assert hits, [f.code for f in into.findings]
+    assert hits[0].severity == "FAIL"
+    assert hits[0].metrics["descent_mm"] == pytest.approx(5.2, abs=0.01)
+
+    # And an XY move at that height still collides.
     lines.append("G1 X130.000 Y130.000 F1200")
     moving = simulate("\n".join(lines) + "\n", profile="bambu_p2s")
     assert [f for f in moving.findings if f.code == "COLLISION_TOOLHEAD"], [
@@ -677,8 +685,8 @@ def _tower_then_purge(purge_y: float) -> str:
         for x, y in ((110.0, 230.0), (110.0, 250.0), (90.0, 250.0), (90.0, 230.0)):
             e += 20 * 0.42 * 0.2 / 2.405
             lines.append(f"G1 X{x:.3f} Y{y:.3f} E{e:.5f} F1200")
+    lines.append("G1 X65.000 Y265.000 F6000")  # leave at the top, then lower clear
     lines.append("G1 Z0.200 F600")
-    lines.append("G1 X65.000 Y265.000 F6000")
     e += 35 * 0.42 * 0.2 / 2.405
     lines.append(f"G1 X100.000 Y{purge_y:.3f} E{e:.5f} F1200")
     return "\n".join(lines) + "\n"

@@ -24,6 +24,30 @@ the admissibility gate, and the **Nozzy 3D Cinema** HTML inspector.
 - **Runs in Colab.** One click, no local install.
 - **Deterministic.** No timestamps, no network, no telemetry, no random order.
 
+## Fork notes (AlexsCodingAgent/printguard)
+
+This fork fixes defects found while checking real OrcaSlicer output for a
+FlashForge Creator 5 Pro and synthetic collision jobs:
+
+- **Layer count:** `;BEFORE_LAYER_CHANGE` / `;AFTER_LAYER_CHANGE` no longer
+  count as extra layers (an Orca 2.5.3 120-layer print reported 362).
+- **Swept collisions:** the toolhead/gantry test now covers the whole moved
+  segment, not only its endpoint, so a long travel that crosses a tall feature
+  and ends clear of it is caught.
+- **Z descents:** a pure `G1 Z` that drives the nozzle below the local printed
+  top at a fixed XY is now a `COLLISION_TOOLHEAD` (an absolute `G1 Z10` park
+  move is caught on the descent itself, not only on a following XY move).
+- **Bridge features:** runs the slice tags `Bridge` / `Internal Bridge` are
+  allowed up to 16 mm; untagged runs still fail at 4 mm.
+- **Per-tool materials:** the volumetric-flow limit and material label come
+  from the active tool's filament, not always `materials[0]`. Positional
+  `; filament_type = PETG;PETG;PLA;PLA` headers keep their slot order.
+- **`flashforge_c5p` profile:** 256³ bed, usable 0..256, PLA 12 / PETG 18
+  mm³/s (from `machine_c5_safe.json` + `fil_c5_slot*.json`), independent
+  toolheads: no AMS purge warnings and no prime-tower-required drift failure.
+  Shroud zones are the wide generic CoreXY values until the C5P toolhead is
+  calipered.
+
 ## The Nozzy 3D Cinema inspector
 
 `printguard sim part.gcode --html tracker.html` writes a single standalone HTML5
@@ -63,7 +87,7 @@ checks.
 | FAIL | `COLLISION_TOOLHEAD` | Duct, sock, or nozzle cone hits printed material | Obstacle inside the four-zone envelope plus the safety pad |
 | FAIL | `COLLISION_GANTRY` | The X gantry passes below printed material | Obstacle taller than the gantry band below the nozzle |
 | WARN | `TIGHT_CLEARANCE` | Toolhead passes too close to a part | Clearance below the profile safety margin |
-| FAIL | `FLOATING_EXTRUSION` | Material is extruded in mid-air | Unsupported run over 4 mm (16 mm on bridge or infill) |
+| FAIL | `FLOATING_EXTRUSION` | Material is extruded in mid-air | Unsupported run over 4 mm (up to 16 mm when the slice tags it Bridge / Internal Bridge) |
 | WARN | `TOP_SKIN_RIPPLE` | Top skin prints too fast and ripples | Over 205 mm/s, or over 90 mm/s with dark filament |
 | WARN | `BED_ADHESION_TIPOVER` | Tall narrow part tips or peels | Height above 30 mm and height/footprint over 3.5 |
 | FAIL | `OVER_VOLUMETRIC_FLOW` | Hotend cannot melt the requested flow | Flow above the profile limit (21 mm3/s PLA, 12 mm3/s PETG on a P2S) |
@@ -213,7 +237,7 @@ for entry in gallery["scenarios"]:
 
 ## Printer profiles
 
-Eight profiles ship with the package. Each one carries the bed size, the usable
+Nine profiles ship with the package. Each one carries the bed size, the usable
 volume, the four-zone toolhead envelope, flow limits, acceleration, and the
 machine VFA band.
 
@@ -227,8 +251,10 @@ machine VFA band.
 | `prusa_mk4s` | Prusa MK4S | 250 x 210 x 220 | 240 x 200 x 215 | Z 22 mm | 22 / 13 |
 | `voron_24_350` | Voron 2.4 350 | 350 x 350 x 330 | 340 x 340 x 325 | Z 24 mm | 25 / 14 |
 | `generic_corexy_256` | Generic CoreXY 256 | 256 x 256 x 256 | 248 x 248 x 248 | Z 26 mm | 18 / 10 |
+| `flashforge_c5p` | FlashForge Creator 5 Pro | 256 x 256 x 256 | 256 x 256 x 256 | Z 26 mm | 12 / 18 |
 
-Short aliases work too: `--profile p2s`, `--profile mk4s`, `--profile voron`.
+Short aliases work too: `--profile p2s`, `--profile mk4s`, `--profile voron`,
+`--profile c5p`.
 
 ## How it works
 
