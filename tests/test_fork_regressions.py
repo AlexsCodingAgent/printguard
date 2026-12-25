@@ -198,7 +198,9 @@ def _pillars_and_bridge(gap: float, tag: bool) -> str:
 
 def test_untagged_bridge_span_still_fails():
     result = simulate(_pillars_and_bridge(20.0, tag=False), profile="generic_corexy_256")
-    assert _find(result, "FLOATING_EXTRUSION")
+    hits = _find(result, "FLOATING_EXTRUSION")
+    assert hits
+    assert "feature" in hits[0].metrics
 
 
 def test_tagged_bridge_span_up_to_the_limit_passes():

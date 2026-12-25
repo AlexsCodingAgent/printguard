@@ -1016,6 +1016,7 @@ def _layer_float_runs(
                         "gap": gap_mm,
                         "bridged": bridged,
                         "bridge_feature": _is_bridge_feature(mv.feature_type),
+                        "feature": mv.feature_type or "",
                         "x": px,
                         "y": py,
                         "z": z1,
@@ -1640,6 +1641,7 @@ def simulate(
                     "run_mm": round(run["length_mm"], 2),
                     "gap_mm": round(run["gap"], 2),
                     "span_start_mm": round(run["s_start"], 2),
+                    "feature": run.get("feature", ""),
                 },
                 run["index"],
             )
